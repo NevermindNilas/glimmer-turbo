@@ -109,6 +109,7 @@ Already have the two model files? `MODELS=/path/to/folder ./install.sh`, and the
 | `MODELS` | `./models` | folder of the model files |
 | `GLIMMER_ATTN_W8` | 0 | 1 uses a different attention schedule for long contexts (by ApatheticMioz), same output. Measured 1 to 4 % faster on two other RTX 3090s and 2 to 6 % slower on mine, so try both |
 | `GLIMMER_MASK_FREE` | 1 | compares token positions on the GPU instead of storing a large attention mask (by ApatheticMioz), same output. Saves about 700 MB of VRAM at 524288 context, less at smaller sizes. 0 turns it off |
+| `GLIMMER_CHAT_CACHE` | 1 | for several chats with a long shared system prompt: keeps them in the prompt cache so that switching between them reads less again. 0 uses llama.cpp's cache rules |
 
 To keep chats over a restart of the server, create a private folder once with `mkdir -p -m 700 ~/.cache/glimmer-prompts`, then use
 `./run.sh --cache-disk ~/.cache/glimmer-prompts --cache-disk-max-size 6144`. Stop the server with Ctrl+C (once) and it saves them;

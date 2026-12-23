@@ -1,0 +1,158 @@
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 888ab07..8c858a5 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1830,6 +1830,19 @@ private:
+         }
+         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
+ 
++        {
++            // for models with a sliding window (Muse Glimmer): a chat that was dropped from the cache is read again from
++            // its last usable checkpoint, so keep chats that share a system prompt. GLIMMER_CHAT_CACHE=0: llama.cpp's rules
++            const char * env = getenv("GLIMMER_CHAT_CACHE");
++            const bool keep_shared = n_swa > 0 && !(env && atoi(env) == 0);
++
++            slot_sched.keep_shared = keep_shared;
++            if (prompt_cache) {
++                prompt_cache->keep_shared = keep_shared;
++                SRV_INF("chat cache rules for shared system prompts: %s\n", keep_shared ? "on" : "off");
++            }
++        }
++
+         if (params_base.n_ctx_checkpoints > 0) {
+             SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
+                     params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
+@@ -3037,12 +3050,17 @@ private:
+ 
+         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
+             // make room for the new checkpoint, if needed
+-            const auto & cur = *slot.prompt.checkpoints.front();
++            // keep_shared: the oldest one covers the system prompt, new chats and compacted chats start from it
++            auto it_old = slot.prompt.checkpoints.begin();
++            if (slot_sched.keep_shared && slot.prompt.checkpoints.size() > 1 && params_base.n_ctx_checkpoints > 2) {
++                ++it_old;
++            }
++            const auto & cur = **it_old;
+ 
+             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+ 
+-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
++            slot.prompt.checkpoints.erase(it_old);
+         }
+ 
+         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 4c5b980..d7cc515 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -641,6 +641,9 @@ std::string server_prompt_cache_disk_compat(const common_params & params, uint64
+ // server_prompt_cache
+ //
+ 
++// keep_shared: a prompt that loses more tokens than this is saved before its slot is used for something else
++static constexpr int N_SPLIT_KEEP = 512;
++
+ size_t server_prompt_cache::size() const {
+     size_t res = 0;
+ 
+@@ -761,7 +764,8 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
+     // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
+     const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
+ 
+-    lcp = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
++    // keep_shared ranks by the tokens that can really be reused: past a split only a checkpoint helps
++    lcp = is_empty ? 0 : keep_shared ? prompt.get_shareable_prefix(tokens_new, true) : prompt.tokens.get_common_prefix(tokens_new);
+ 
+     f_keep_best = is_empty ? -1.0f : float(lcp) / prompt.tokens.size();
+     float f_sim_best = float(lcp) / tokens_new.size();
+@@ -777,14 +781,15 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
+             continue;
+         }
+ 
+-        const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
++        const int lcp_cur = keep_shared ? it->prompt.get_shareable_prefix(tokens_new, true) : it->prompt.tokens.get_common_prefix(tokens_new);
+ 
+         const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
+         const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
+ 
+         SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
+ 
+-        if (is_better_match(lcp_cur, f_keep_cur, lcp, f_keep_best)) {
++        // keep_shared: a restore takes about as long as reading 128 tokens
++        if (keep_shared ? lcp_cur > lcp + 128 : is_better_match(lcp_cur, f_keep_cur, lcp, f_keep_best)) {
+             f_keep_best = f_keep_cur;
+             f_sim_best  = f_sim_cur;
+             lcp         = lcp_cur;
+@@ -814,6 +819,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+     int lcp_best = 0;
+     float f_keep_best = -1.0f;
+     auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, f_keep_best);
++    bool from_disk = false;
+ 
+     if (disk && !lora_should_clear_cache(disk->lora, lora_new)) {
+         server_prompt_cache_state state;
+@@ -823,6 +829,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+             lcp_best = state.prompt.tokens.get_common_prefix(tokens_new);
+             states.push_back(std::move(state));
+             it_found = std::prev(states.cend());
++            from_disk = true;
+         }
+     }
+ 
+@@ -872,9 +879,17 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
+         }
+ 
+-        prompt = std::move(it_best->prompt);
+-
+-        states.erase(it_best);
++        // keep_shared: the new prompt splits from this one early (another chat with the same system prompt),
++        // so keep the entry, its own chat will need the rest. a file on disk stays there anyway
++        const int n_split = it_best->prompt.n_tokens() - (int) it_best->prompt.tokens.get_common_prefix(tokens_new);
++        if (keep_shared && !from_disk && n_split > N_SPLIT_KEEP) {
++            SRV_TRC(" - keeping the cached prompt, %d tokens are not shared\n", n_split);
++            prompt = it_best->prompt.clone();
++            states.splice(states.end(), states, it_best);
++        } else {
++            prompt = std::move(it_best->prompt);
++            states.erase(it_best);
++        }
+ 
+         SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
+     }
+@@ -1036,7 +1051,9 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+             }
+ 
+             // if we are about to lose a large portion of the existing context - save it in the prompt cache
+-            if (f_keep < 0.5f) {
++            // keep_shared: count tokens, a long shared system prompt hides the loss of a whole chat from f_keep
++            const int n_lost = ret->prompt->n_tokens() - (int) ret->prompt->tokens.get_common_prefix(task.tokens);
++            if (keep_shared ? n_lost > N_SPLIT_KEEP : f_keep < 0.5f) {
+                 update_cache = true;
+             }
+         }
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index 3b905ac..4b03761 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -185,6 +185,9 @@ struct server_prompt_cache {
+     // in tokens, 0 = no limit
+     size_t limit_tokens = 0;
+ 
++    // keep chats that share a system prompt, see GLIMMER_CHAT_CACHE in server-context.cpp
++    bool keep_shared = false;
++
+     size_t size() const;
+ 
+     size_t n_tokens() const;
+@@ -267,6 +270,9 @@ struct server_slot_sched {
+     // the memory can only be copied as a whole: the donor must end a batch exactly at the end of the shared tokens
+     bool donor_exact = false;
+ 
++    // same as server_prompt_cache::keep_shared
++    bool keep_shared = false;
++
+     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
+     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;
+ 
