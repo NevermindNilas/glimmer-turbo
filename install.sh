@@ -24,7 +24,7 @@ if [[ ! -d llama.cpp/.git ]]; then
   git -C llama.cpp.tmp -c advice.detachedHead=false -c core.autocrlf=false checkout -q FETCH_HEAD
   mv llama.cpp.tmp llama.cpp
 fi
-sum=$(cat patches/glimmer-turbo.patch patches/glimmer-w8-attn.patch patches/glimmer-mask-free-attn.patch patches/glimmer-chat-cache.patch | sha256sum | cut -d' ' -f1)
+sum=$(cat patches/glimmer-turbo.patch patches/glimmer-w8-attn.patch patches/glimmer-mask-free-attn.patch patches/glimmer-chat-cache.patch patches/glimmer-prompt-bits.patch | sha256sum | cut -d' ' -f1)
 if [[ $(cat llama.cpp/.glimmer-turbo 2>/dev/null) != "$sum" ]]; then
   echo "== applying the patches"
   git -C llama.cpp reset -q --hard "$LLAMA_COMMIT"; git -C llama.cpp clean -fdq -e build
@@ -32,6 +32,7 @@ if [[ $(cat llama.cpp/.glimmer-turbo 2>/dev/null) != "$sum" ]]; then
   git -C llama.cpp apply --whitespace=nowarn ../patches/glimmer-w8-attn.patch
   git -C llama.cpp apply --whitespace=nowarn ../patches/glimmer-mask-free-attn.patch
   git -C llama.cpp apply --whitespace=nowarn ../patches/glimmer-chat-cache.patch
+  git -C llama.cpp apply --whitespace=nowarn ../patches/glimmer-prompt-bits.patch
   echo "$sum" > llama.cpp/.glimmer-turbo
 fi
 echo "== building with $JOBS jobs (the CUDA kernels take 5 to 20 minutes the first time)"

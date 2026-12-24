@@ -136,6 +136,7 @@ Already have the two model files? `MODELS=/path/to/folder ./install.sh`, and the
 | `GLIMMER_ATTN_W8` | 0 | 1 uses a different attention schedule for long contexts (by ApatheticMioz), same output. Measured 1 to 4 % faster on two other RTX 3090s and 2 to 6 % slower on mine, so try both |
 | `GLIMMER_MASK_FREE` | 1 | compares token positions on the GPU instead of storing a large attention mask (by ApatheticMioz), same output. Saves about 700 MB of VRAM at 524288 context, less at smaller sizes. 0 turns it off |
 | `GLIMMER_CHAT_CACHE` | 1 | for several chats with a long shared system prompt: keeps them in the prompt cache so that switching between them reads less again. 0 uses llama.cpp's cache rules |
+| `GGML_CUDA_U4_PROMPT_BITS` | not set | reads prompts faster by rounding the inputs of the weight multiplications to 8 instead of 12 bits, only in batches of more than 64 tokens. Recommended: `8,12,12` (only the up and gate matrices), about 14 % faster. `8` (all matrices) is about 30 % faster but clearly less accurate. **Both change the output a little**, see [below](#does-it-change-the-output) |
 
 To keep chats over a restart of the server, create a private folder once with `mkdir -p -m 700 ~/.cache/glimmer-prompts`, then use
 `./run.sh --cache-disk ~/.cache/glimmer-prompts --cache-disk-max-size 6144`. Stop the server with Ctrl+C (once) and it saves them;
@@ -183,6 +184,19 @@ It is built not to, and this is what was tested:
   stock in rare cases (about 0.5 % of synthetic worst-case columns). `GGML_CUDA_U4_BITS=16` is more exact and about 3 % slower.
 - A drafted token is accepted or replaced by a rule that gives exactly the model's own distribution. Statistical tests on
   the real code (up to 200,000 trials per setting) found no difference from plain sampling.
+
+`GGML_CUDA_U4_PROMPT_BITS` is the exception and therefore off by default. Average KL divergence from the 16 bit reference on two
+texts (llama.cpp's build.md and speculative.md, and the start of llama-kv-cache.cpp, 10,240 tokens each):
+
+| | docs | code |
+|---|---|---|
+| not set | 0.00011 | 0.00025 |
+| `8,12,12` | 0.00040 | 0.00055 |
+| stock llama.cpp, q8_0 cache | 0.00051 | 0.00064 |
+| `8` | 0.00172 | 0.00216 |
+
+Writing keeps 12 bits with one slot. With several slots, a slot that writes while another one reads a prompt shares its batch, so its
+tokens are computed with the setting too during that time.
 
 The same seed does not give the same text as stock llama.cpp, because random numbers are used in a different order.
 
