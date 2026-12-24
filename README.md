@@ -167,6 +167,8 @@ python3 bench/bench.py --compare stock turbo mycard
 - **Smaller, faster weights.** Every block of 256 weights in Meta's INT4 file uses a single scale and offset, but the format
   stores eight. The patch checks this while loading, keeps the same values in 133 instead of 144 bytes and multiplies them
   on the GPU's INT4 tensor cores. One pass over 16 tokens drops from 31 to 19 ms, and 1.1 GB of VRAM is freed.
+  This works with every `-lm` load mode. Before 2026-12-24, `-lm none`, `mlock` and `dio` turned it off without a warning, so
+  update (`git pull`, then `./install.sh`) if you use one of them.
 - **A tree of guesses instead of a chain.** The drafter's scores give several likely continuations. The model checks 16
   to 32 of them in one pass (often only 8 at long contexts, where each one costs more) and keeps the longest correct path.
 - **Less overhead.** Fused kernels for attention on the q8_0 cache, norms and the drafter, and top-k on the GPU.
