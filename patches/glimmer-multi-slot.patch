@@ -1,0 +1,938 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index c4b63ad..e0e4df6 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1870,6 +1870,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+         opt.draw      = dp.result_q != nullptr; // greedy targets are only matched
+         opt.temp      = opt.draw ? dp.temp : 1.0f;
+         opt.entropy   = dp.entropy;
++        if (dp.n_tree_max > 0) {
++            opt.n_nodes = std::min(opt.n_nodes, dp.n_tree_max);
++        }
+ 
+         auto & rng     = dflash2_rng[seq_id];
+         auto & builder = tree_builders[seq_id];
+diff --git a/common/speculative.h b/common/speculative.h
+index b40c171..a05bcb2 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -83,6 +83,9 @@ struct common_speculative_draft_params {
+ 
+     // set it to make draft-dflash2 draft a tree of common_draft_tree_n() nodes, result then holds the tokens of nodes 1..n-1
+     common_draft_tree * result_tree = nullptr;
++
++    // most nodes of this tree, for a batch shared with other sequences (0: common_draft_tree_n())
++    int32_t n_tree_max = 0;
+     // mean entropy of the target distribution over the last tokens, a feature of the tree policy
+     float entropy = 0.3f;
+ };
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index fe37da6..56adc40 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -2346,6 +2346,13 @@ extern "C" {
+             struct ggml_tensor * q_pos,
+             int32_t              n_swa);
+ 
++    // optional hint: the blocks of 64 K/V rows that can be visible to the queries, the mask still decides
++    //   blocks I32: list index for each group of 4 queries, length of each list, then the lists of k->ne[1]/64 entries each
++    // ggml_flash_attn_ext_set_attn_pos() takes the same data behind the positions in q_pos
++    GGML_API void ggml_flash_attn_ext_set_blocks(
++            struct ggml_tensor * a,
++            struct ggml_tensor * blocks);
++
+     GGML_API void ggml_flash_attn_ext_set_sinks(
+             struct ggml_tensor * a,
+             struct ggml_tensor * sinks);
+@@ -2591,12 +2598,15 @@ extern "C" {
+             const struct ggml_dflash2_column * columns);
+ 
+     // KQ mask of a batch of at most 64 tokens that form a tree (root first, at the lowest position), expanded on the device
+-    //   a [n_kv + 4*n_tokens] I32: the position of every cell (-1: hidden), then position, cell, ancestor bits 0-31 and 32-63 of every token
++    // the batch may hold the trees of several sequences:
++    //   a [n_seqs*n_kv + 8*n_tokens] I32: for every sequence the position of every cell (-1: hidden), then for every token
++    //     position, cell, ancestor bits 0-31 and 32-63, sequence index, lowest position of the sequence in the batch, 0, 0
+     //   result [n_kv, n_tokens] F16: 0 where the token sees the cell, -INF elsewhere; n_swa > 0: only the last n_swa positions
+     GGML_API struct ggml_tensor * ggml_tree_mask(
+             struct ggml_context * ctx,
+             struct ggml_tensor  * a,
+             int64_t               n_tokens,
++            int64_t               n_seqs,
+             int32_t               n_swa);
+ 
+     // DSA lightning indexer
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 58c461d..7702b46 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -12952,14 +12952,15 @@ void ggml_compute_forward_fwht(const ggml_compute_params * params, ggml_tensor *
+ void ggml_compute_forward_tree_mask(const ggml_compute_params * params, ggml_tensor * dst) {
+     const int64_t   n_kv  = dst->ne[0];
+     const int32_t   n_swa = ggml_get_op_params_i32(dst, 0);
+-    const int32_t * pos   = (const int32_t *) dst->src[0]->data;
+-    const int32_t * tok   = pos + n_kv;
++    const int32_t * pos0  = (const int32_t *) dst->src[0]->data;
++    const int32_t * tok   = pos0 + n_kv*ggml_get_op_params_i32(dst, 1);
+ 
+     const ggml_fp16_t keep = GGML_CPU_FP32_TO_FP16(0.0f);
+     const ggml_fp16_t drop = GGML_CPU_FP32_TO_FP16(-INFINITY);
+ 
+     for (int64_t i = params->ith; i < dst->ne[1]; i += params->nth) {
+-        const int32_t * t     = tok + 4*i;
++        const int32_t * t     = tok + 8*i;
++        const int32_t * pos   = pos0 + n_kv*t[4];
+         const int32_t   p_min = n_swa > 0 ? std::max(t[0] - n_swa + 1, 0) : 0;
+         ggml_fp16_t   * out   = (ggml_fp16_t *) ((char *) dst->data + i*dst->nb[1]);
+         for (int64_t c = 0; c < n_kv; ++c) {
+@@ -12967,7 +12968,7 @@ void ggml_compute_forward_tree_mask(const ggml_compute_params * params, ggml_ten
+         }
+         for (int64_t k = 0; k < dst->ne[1]; ++k) {
+             if (!((uint32_t) t[2 + k/32] >> (k % 32) & 1)) {
+-                out[tok[4*k + 1]] = drop;
++                out[tok[8*k + 1]] = drop;
+             }
+         }
+     }
+diff --git a/ggml/src/ggml-cuda/smallops-fattn.cuh b/ggml/src/ggml-cuda/smallops-fattn.cuh
+index 963dbc4..9ea2045 100644
+--- a/ggml/src/ggml-cuda/smallops-fattn.cuh
++++ b/ggml/src/ggml-cuda/smallops-fattn.cuh
+@@ -166,11 +166,18 @@ static __device__ __forceinline__ void so_load_mask(const half * mask, half2 * m
+ // MASKFREE reads cell positions kv_pos (I32, -1 for empty cells) and query positions q_pos
+ // instead of the F16 mask: keep cell c for query row i if kv_pos[c] >= 0, kv_pos[c] <= q_pos[i]
+ // and (n_swa <= 0 or q_pos[i] - kv_pos[c] < n_swa).
+-template <int W, bool MASKFREE = false>
++// BLOCKS: each group of 4 query rows only reads the listed batches of the cache (see ggml_flash_attn_ext_set_blocks)
++struct so_blocks {
++    const int32_t * data; // list index of each group, length of each list, lists of n_batches entries
++    int             n_groups;
++    int             n_lists;
++};
++
++template <int W, bool MASKFREE = false, bool BLOCKS = false>
+ static __device__ __forceinline__ void so_attn_impl(
+         const so_query * Q, const char * K, const char * V, const half * mask, const int64_t mask_stride,
+         float * parts, float2 * meta, const int n_rows, const int n_batches, const float scale,
+-        const int32_t * kv_pos, const int32_t * q_pos, const int n_swa) {
++        const int32_t * kv_pos, const int32_t * q_pos, const int n_swa, const so_blocks blocks) {
+     const int lane = threadIdx.x % 32;
+     const int head = blockIdx.z;
+     const int row  = blockIdx.y*W + threadIdx.x/32;
+@@ -188,8 +195,24 @@ static __device__ __forceinline__ void so_attn_impl(
+     __shared__ so_tile tile;
+ 
+     const int off   = 8*head;  // head 1 starts 136 bytes into the row, its 16 byte units at 128
+-    const int k_beg = (int64_t) n_batches* blockIdx.x     /gridDim.x;
+-    const int k_end = (int64_t) n_batches*(blockIdx.x + 1)/gridDim.x;
++    int n_list = n_batches;
++    const int32_t * list = nullptr;
++    if constexpr (BLOCKS) {
++        const int l = blocks.data[blockIdx.y*(W/4)];
++        n_list = blocks.data[blocks.n_groups + l];
++        list   = blocks.data + blocks.n_groups + blocks.n_lists + (int64_t) l*n_batches;
++    }
++    const int k_beg = (int64_t) n_list* blockIdx.x     /gridDim.x;
++    const int k_end = (int64_t) n_list*(blockIdx.x + 1)/gridDim.x;
++    // batch of the cache at place k
++    const auto at = [&](const int k) {
++        if constexpr (BLOCKS) {
++            return (int) list[k];
++        } else {
++            return k;
++        }
++    };
++    int kb = !BLOCKS || k_beg < k_end ? at(k_beg) : 0;
+ 
+     K    += 128*head;
+     V    += 128*head;
+@@ -197,12 +220,12 @@ static __device__ __forceinline__ void so_attn_impl(
+         mask += (active ? row : 0)*mask_stride;
+     }
+ 
+-    so_fetch<W>(K + (int64_t) k_beg*SO_NB*SO_ROW, raw_K);
+-    so_fetch<W>(V + (int64_t) k_beg*SO_NB*SO_ROW, raw_V);
++    so_fetch<W>(K + (int64_t) kb*SO_NB*SO_ROW, raw_K);
++    so_fetch<W>(V + (int64_t) kb*SO_NB*SO_ROW, raw_V);
+ 
+     half2 m[SO_NB/8] = {};
+     if constexpr (!MASKFREE) {
+-        so_load_mask(mask, m, k_beg, lane);
++        so_load_mask(mask, m, kb, lane);
+     }
+ 
+     uint32_t q_hi[4][4];
+@@ -225,16 +248,21 @@ static __device__ __forceinline__ void so_attn_impl(
+     float vmax[2] = { -INFINITY, -INFINITY };
+     float vsum[2] = { 0.0f, 0.0f };
+ 
+-    for (int kb = k_beg; kb < k_end; ++kb) {
++    for (int k_at = k_beg, kb_next = kb; k_at < k_end; ++k_at) {
++        kb = kb_next;
++        const bool more = k_at + 1 < k_end;
++        if (more) {
++            kb_next = at(k_at + 1);
++        }
+         cp_async_wait_all();
+         __syncthreads();
+         so_unpack_rows<W>(raw_K, raw_V, off, tile);
+         __syncthreads();
+ 
+         float c[SO_NB/8][4] = {};
+-        if (kb + 1 < k_end) {
+-            so_fetch<W>(K + (int64_t) (kb + 1)*SO_NB*SO_ROW, raw_K);
+-            so_fetch<W>(V + (int64_t) (kb + 1)*SO_NB*SO_ROW, raw_V);
++        if (more) {
++            so_fetch<W>(K + (int64_t) kb_next*SO_NB*SO_ROW, raw_K);
++            so_fetch<W>(V + (int64_t) kb_next*SO_NB*SO_ROW, raw_V);
+         }
+         if (!active) {
+             continue;
+@@ -293,8 +321,8 @@ static __device__ __forceinline__ void so_attn_impl(
+             }
+         }
+         if constexpr (!MASKFREE) {
+-            if (kb + 1 < k_end) {
+-                so_load_mask(mask, m, kb + 1, lane);
++            if (more) {
++                so_load_mask(mask, m, kb_next, lane);
+             }
+         }
+ 
+@@ -376,22 +404,22 @@ static __device__ __forceinline__ void so_attn_impl(
+ 
+ // grid: x = chunk of the cache, y = group of W query rows, z = K/V head
+ // parts: [chunk][query row][32 heads][128], meta: (max, sum) per [chunk][query row][32 heads]
+-template <int W>
++template <int W, bool BLOCKS>
+ __launch_bounds__(32*W, 8/W)
+ static __global__ void smallops_attn(
+         const so_query * Q, const char * K, const char * V, const half * mask, const int64_t mask_stride,
+-        float * parts, float2 * meta, const int n_rows, const int n_batches, const float scale) {
++        float * parts, float2 * meta, const int n_rows, const int n_batches, const float scale, const so_blocks blocks) {
+     ggml_cuda_pdl_sync();
+-    so_attn_impl<W, false>(Q, K, V, mask, mask_stride, parts, meta, n_rows, n_batches, scale, nullptr, nullptr, 0);
++    so_attn_impl<W, false, BLOCKS>(Q, K, V, mask, mask_stride, parts, meta, n_rows, n_batches, scale, nullptr, nullptr, 0, blocks);
+ }
+ 
+-template <int W>
++template <int W, bool BLOCKS>
+ __launch_bounds__(32*W, 8/W)
+ static __global__ void smallops_attn_maskfree(
+         const so_query * Q, const char * K, const char * V, const int32_t * kv_pos, const int32_t * q_pos, const int n_swa,
+-        float * parts, float2 * meta, const int n_rows, const int n_batches, const float scale) {
++        float * parts, float2 * meta, const int n_rows, const int n_batches, const float scale, const so_blocks blocks) {
+     ggml_cuda_pdl_sync();
+-    so_attn_impl<W, true>(Q, K, V, nullptr, 0, parts, meta, n_rows, n_batches, scale, kv_pos, q_pos, n_swa);
++    so_attn_impl<W, true, BLOCKS>(Q, K, V, nullptr, 0, parts, meta, n_rows, n_batches, scale, kv_pos, q_pos, n_swa, blocks);
+ }
+ 
+ // sums the parts of head i, undoes the Hadamard rotation of V and applies the sigmoid gate: r = H(VKQ)*sigmoid(gate)
+diff --git a/ggml/src/ggml-cuda/smallops.cu b/ggml/src/ggml-cuda/smallops.cu
+index 808accb..9ef3e85 100644
+--- a/ggml/src/ggml-cuda/smallops.cu
++++ b/ggml/src/ggml-cuda/smallops.cu
+@@ -343,6 +343,9 @@ static int so_fuse_attn(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgr
+     const ggml_tensor * K = m.fa->src[1], * V = m.fa->src[2], * mask = m.fa->src[3];
+     const ggml_tensor * kv_pos = m.fa->src[8], * q_pos = m.fa->src[9];
+     const bool mask_free = kv_pos != nullptr;
++    if (q_pos && !mask_free && ggml_nelements(q_pos) < (qkv.n_rows + 3)/4 + 1 + K->ne[1]/SO_NB) {
++        return 0;
++    }
+     if ((uintptr_t) K->data % 16 != 0 || (uintptr_t) V->data % 16 != 0 ||
+             (mask && ((uintptr_t) mask->data % 16 != 0 || mask->nb[1] % 16 != 0)) ||
+             (mask_free && ((uintptr_t) kv_pos->data % 16 != 0 || (uintptr_t) q_pos->data % 16 != 0))) {
+@@ -360,12 +363,23 @@ static int so_fuse_attn(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgr
+     const cudaStream_t stream = ctx.stream();
+     const int n_rows    = qkv.n_rows;
+     const int n_batches = K->ne[1]/SO_NB;
++    // lists of the cache blocks to read: behind the query positions, or alone in src[9]
++    so_blocks blocks = {};
++    {
++        const int64_t skip = mask_free ? m.fa->src[0]->ne[1] : 0;
++        if (q_pos && q_pos->ne[0] > skip) {
++            blocks.data     = (const int32_t *) q_pos->data + skip;
++            blocks.n_groups = (m.fa->src[0]->ne[1] + 3)/4;
++            blocks.n_lists  = (q_pos->ne[0] - skip - blocks.n_groups)/(1 + n_batches);
++        }
++    }
++
+     // Long-context: 8 query rows per block halve K/V loads/unpack when the old schedule filled 160
+     // blocks (n_chunks kept from SO_W=4; per-row arithmetic unchanged -> bit-identical). Short and
+     // SWA regimes keep W=4 where W=8 would use only half the SMs.
+     static const bool w8_enabled = [] { const char * e = getenv("GLIMMER_ATTN_W8"); return e && atoi(e) != 0; }();
+     const int  ref_groups = 2*((n_rows + SO_W - 1)/SO_W);
+-    const bool attn_w8 = w8_enabled && n_rows % 8 == 0 && n_batches >= 120 && ref_groups*n_batches >= 480;
++    const bool attn_w8 = w8_enabled && blocks.n_lists <= 1 /* the lists are per 4 rows */ && n_rows % 8 == 0 && n_batches >= 120 && ref_groups*n_batches >= 480;
+     const int  attn_w  = attn_w8 ? 8 : SO_W;
+     const int n_groups  = (n_rows + attn_w - 1)/attn_w;
+     const int n_chunks  = so_attn_chunks(n_rows, n_batches);
+@@ -387,10 +401,11 @@ static int so_fuse_attn(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgr
+             query.ptr, (char *) qkv.k_set->data, (char *) qkv.v_set->data,
+             (const int64_t *) qkv.k_set->src[1]->data, (const int64_t *) qkv.v_set->src[1]->data, rope, qkv.eps, n_vec);
+         const ggml_cuda_kernel_launch_params params_a(dim3(n_chunks, n_groups, 2), dim3(32*attn_w, 1, 1), 0, stream);
+-        ggml_cuda_kernel_launch(attn_w8 ? smallops_attn_maskfree<8> : smallops_attn_maskfree<SO_W>, params_a,
++        ggml_cuda_kernel_launch(blocks.data ? (attn_w8 ? smallops_attn_maskfree<8, true>  : smallops_attn_maskfree<SO_W, true>) :
++                                              (attn_w8 ? smallops_attn_maskfree<8, false> : smallops_attn_maskfree<SO_W, false>), params_a,
+             query.ptr, (const char *) K->data, (const char *) V->data,
+             (const int32_t *) kv_pos->data, (const int32_t *) q_pos->data, ggml_get_op_params_i32(m.fa, 5),
+-            parts.ptr, meta.ptr, n_rows, n_batches, scale);
++            parts.ptr, meta.ptr, n_rows, n_batches, scale, blocks);
+         ggml_cuda_u4_plan plan;
+         if (m.gate && so_plan_weights(cgraph, m.last, m.out, plan) && plan.nu == SO_HEADS) {
+             ggml_cuda_pool_alloc<char> act(ctx.pool(), ggml_cuda_u4_act_size(plan));
+@@ -417,14 +432,14 @@ static int so_fuse_attn(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgr
+ 
+     if (attn_w8) {
+         const ggml_cuda_kernel_launch_params params_a(dim3(n_chunks, n_groups, 2), dim3(32*8, 1, 1), 0, stream);
+-        ggml_cuda_kernel_launch(smallops_attn<8>, params_a,
++        ggml_cuda_kernel_launch(blocks.data ? smallops_attn<8, true> : smallops_attn<8, false>, params_a,
+             query.ptr, (const char *) K->data, (const char *) V->data, (const half *) mask->data, mask_stride,
+-            parts.ptr, meta.ptr, n_rows, n_batches, scale);
++            parts.ptr, meta.ptr, n_rows, n_batches, scale, blocks);
+     } else {
+         const ggml_cuda_kernel_launch_params params_a(dim3(n_chunks, n_groups, 2), dim3(32*SO_W, 1, 1), 0, stream);
+-        ggml_cuda_kernel_launch(smallops_attn<SO_W>, params_a,
++        ggml_cuda_kernel_launch(blocks.data ? smallops_attn<SO_W, true> : smallops_attn<SO_W, false>, params_a,
+             query.ptr, (const char *) K->data, (const char *) V->data, (const half *) mask->data, mask_stride,
+-            parts.ptr, meta.ptr, n_rows, n_batches, scale);
++            parts.ptr, meta.ptr, n_rows, n_batches, scale, blocks);
+     }
+ 
+     ggml_cuda_u4_plan plan;
+@@ -498,16 +513,17 @@ static int so_fuse_softcap(ggml_backend_cuda_context & ctx, const ggml_cgraph *
+     return g.at[g.n - 1] - i;
+ }
+ 
+-static __global__ void smallops_tree_mask(const int * __restrict__ pos, half * __restrict__ out, const int64_t ld, const int n_kv, const int n_swa) {
++static __global__ void smallops_tree_mask(const int * __restrict__ pos, half * __restrict__ out, const int64_t ld, const int n_kv, const int n_seqs, const int n_swa) {
+     const int c = blockIdx.x*blockDim.x + threadIdx.x, i = blockIdx.y, N = gridDim.y;
+     if (c >= n_kv) {
+         return;
+     }
+-    const int4 * tok = (const int4 *) (pos + n_kv); // position, cell, ancestor bits
+-    const int4 t = tok[i];
++    const int4 * tok = (const int4 *) (pos + (int64_t) n_seqs*n_kv); // position, cell, ancestor bits | sequence, its lowest position
++    const int4 t = tok[2*i], u = tok[2*i + 1];
++    pos += (int64_t) u.x*n_kv;
+     bool keep = pos[c] >= 0 && pos[c] <= t.x && (n_swa <= 0 || t.x - pos[c] < n_swa);
+-    for (int k = 0; keep && pos[c] >= tok[0].x && k < N; k++) { // the cells before the root belong to no token of the tree
+-        keep = tok[k].y != c || ((unsigned) (k < 32 ? t.z : t.w) >> (k & 31) & 1);
++    for (int k = 0; keep && pos[c] >= u.y && k < N; k++) { // the cells before the root belong to no token of the tree
++        keep = tok[2*k].y != c || ((unsigned) (k < 32 ? t.z : t.w) >> (k & 31) & 1);
+     }
+     out[i*ld + c] = keep ? 0.0f : -INFINITY;
+ }
+@@ -515,7 +531,7 @@ static __global__ void smallops_tree_mask(const int * __restrict__ pos, half * _
+ void ggml_cuda_op_tree_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const int n_kv = dst->ne[0];
+     smallops_tree_mask<<<dim3((n_kv + 255)/256, dst->ne[1]), 256, 0, ctx.stream()>>>((const int *) dst->src[0]->data, (half *) dst->data,
+-        dst->nb[1]/sizeof(half), n_kv, ggml_get_op_params_i32(dst, 0));
++        dst->nb[1]/sizeof(half), n_kv, ggml_get_op_params_i32(dst, 1), ggml_get_op_params_i32(dst, 0));
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 02cf7f6..1f5a69f 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -5681,7 +5681,7 @@ void ggml_flash_attn_ext_set_attn_pos(
+     GGML_ASSERT(q_pos  != NULL && q_pos ->type == GGML_TYPE_I32 && ggml_is_contiguous(q_pos));
+     GGML_ASSERT(kv_pos->ne[0] == a->src[1]->ne[1]);
+     GGML_ASSERT(kv_pos->ne[1] == 1 && kv_pos->ne[2] == 1 && kv_pos->ne[3] == 1);
+-    GGML_ASSERT(q_pos ->ne[0] == a->src[0]->ne[1]);
++    GGML_ASSERT(q_pos ->ne[0] >= a->src[0]->ne[1]);
+     GGML_ASSERT(q_pos ->ne[1] == 1 && q_pos ->ne[2] == 1 && q_pos ->ne[3] == 1);
+     GGML_ASSERT(n_swa >= 0);
+ 
+@@ -5690,6 +5690,17 @@ void ggml_flash_attn_ext_set_attn_pos(
+     ggml_set_op_params_i32(a, 5, n_swa);
+ }
+ 
++void ggml_flash_attn_ext_set_blocks(
++        struct ggml_tensor * a,
++        struct ggml_tensor * blocks) {
++    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
++    GGML_ASSERT(a->src[3] != NULL && a->src[5] == NULL);
++    GGML_ASSERT(a->src[8] == NULL && a->src[9] == NULL);
++    GGML_ASSERT(blocks->type == GGML_TYPE_I32 && ggml_is_vector(blocks) && ggml_is_contiguous(blocks));
++
++    a->src[9] = blocks;
++}
++
+ void ggml_flash_attn_ext_set_sinks(
+         struct ggml_tensor * a,
+         struct ggml_tensor * sinks) {
+@@ -6843,13 +6854,15 @@ struct ggml_tensor * ggml_tree_mask(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * a,
+         int64_t               n_tokens,
++        int64_t               n_seqs,
+         int32_t               n_swa) {
+     GGML_ASSERT(a->type == GGML_TYPE_I32 && ggml_is_vector(a) && ggml_is_contiguous(a));
+-    GGML_ASSERT(n_tokens > 0 && n_tokens <= 64 && a->ne[0] > 4*n_tokens);
++    GGML_ASSERT(n_tokens > 0 && n_tokens <= 64 && n_seqs > 0 && a->ne[0] > 8*n_tokens && (a->ne[0] - 8*n_tokens) % n_seqs == 0);
+ 
+-    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, a->ne[0] - 4*n_tokens, n_tokens);
++    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, (a->ne[0] - 8*n_tokens)/n_seqs, n_tokens);
+ 
+     ggml_set_op_params_i32(result, 0, n_swa);
++    ggml_set_op_params_i32(result, 1, (int32_t) n_seqs);
+ 
+     result->op     = GGML_OP_TREE_MASK;
+     result->src[0] = a;
+diff --git a/src/llama-batch.h b/src/llama-batch.h
+index 9a02c0b..f9cd035 100644
+--- a/src/llama-batch.h
++++ b/src/llama-batch.h
+@@ -196,6 +196,7 @@ public:
+     uint32_t get_n_tokens()  const;
+     uint32_t get_n_outputs() const;
+     uint32_t get_n_used()    const;
++    bool     has_tree()      const { return !tree_parent.empty(); } // see llama_batch_ext_set_tree_parent()
+ 
+     bool     has_spans()   const;
+     uint32_t get_n_spans() const;
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 015abfc..16e88ea 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -771,7 +771,8 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+ 
+     // the fallback attends to the whole unified cache with a dense mask
+     if (cparams.auto_fkvr) {
+-        cparams.fused_kv_rows = cparams.flash_attn;
++        // the cache of a DFlash drafter is a small window: its own attention kernel over all of it beats the row lists
++        cparams.fused_kv_rows = cparams.flash_attn && model.arch != LLM_ARCH_DFLASH;
+         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
+         if (cparams.fused_kv_rows && cparams.kv_unified) {
+             for (const auto & node : get_gf_res_reserve()->get_fused_nodes()) {
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 5ee2971..af6f37f 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -51,12 +51,17 @@ static bool can_use_compact_attn_mask(
+     if (!glimmer_mask_free_enabled() || cparams.training || ubatch.is_pos_2d() || ubatch.tree_parent != nullptr) {
+         return false;
+     }
+-    if (cparams.fused_kv_rows && cparams.kv_unified && mctx->get_n_kv_rows() > 0) {
+-        return false;
+-    }
+     return mctx->can_use_compact_mask(ubatch, cparams.flash_attn, cparams.causal_attn);
+ }
+ 
++// attention over the 64-cell blocks of each sequence instead of the whole unified cache
++static bool can_use_blocks(
++        const llama_kv_cache_context * mctx,
++        const llama_ubatch & ubatch,
++        const llama_cparams & cparams) {
++    return cparams.kv_unified && glimmer_mask_free_enabled() && !cparams.training && mctx->use_blocks(ubatch, cparams.flash_attn, cparams.causal_attn);
++}
++
+ static ggml_tensor * build_attn_inp_kq_mask(
+         ggml_context * ctx,
+         const llama_kv_cache_context * mctx,
+@@ -106,11 +111,18 @@ static bool can_reuse_attn_mask(
+         return false;
+     }
+     if (want_compact) {
++        const int64_t n_blocks = cparams.kv_unified ? llama_kv_cache::get_n_blocks_input(ubatch, mctx->get_n_kv()) : 0;
+         return attn_mask.kv_pos->ne[0] == (int64_t) mctx->get_n_kv() &&
+-               attn_mask.q_pos != nullptr && attn_mask.q_pos->ne[0] == (int64_t) ubatch.n_tokens;
++               attn_mask.q_pos != nullptr && attn_mask.q_pos->ne[0] == (int64_t) ubatch.n_tokens + n_blocks;
+     }
+ 
+-    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
++    const bool blocks = attn_mask.compact_allowed && can_use_blocks(mctx, ubatch, cparams);
++    if (blocks != (attn_mask.blocks != nullptr) ||
++            (blocks && attn_mask.blocks->ne[0] != llama_kv_cache::get_n_blocks_input(ubatch, mctx->get_n_kv()))) {
++        return false;
++    }
++
++    const uint32_t n_kv_rows = !blocks && cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
+     const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
+     const auto     n_tokens  = ubatch.n_tokens;
+ 
+@@ -126,6 +138,10 @@ static bool can_reuse_attn_mask(
+         return false;
+     }
+ 
++    if (attn_mask.tree && attn_mask.tree->ne[0] != (int64_t) ubatch.n_seqs_unq*mctx->get_n_kv() + 8*ubatch.n_tokens) {
++        return false;
++    }
++
+     if (!use_rows) {
+         return can_reuse_kq_mask(attn_mask.raw, mctx, ubatch, cparams);
+     }
+@@ -153,22 +169,30 @@ static llm_attn_mask build_attn_inp_attn_mask(
+     attn_mask.n_kv            = mctx->get_n_kv();
+     attn_mask.compact_allowed = allow_compact;
+ 
+-    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
++    const bool    blocks   = allow_compact && can_use_blocks(mctx, ubatch, cparams);
++    const int64_t n_blocks = blocks ? llama_kv_cache::get_n_blocks_input(ubatch, attn_mask.n_kv) : 0;
++
++    const uint32_t n_kv_rows = !blocks && cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
+ 
+     if (n_kv_rows == 0) {
+         attn_mask.rows = nullptr;
+         if (cparams.flash_attn && mctx->use_tree_mask(ubatch)) {
+-            attn_mask.tree = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, attn_mask.n_kv + 4*ubatch.n_tokens);
++            attn_mask.tree = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) ubatch.n_seqs_unq*attn_mask.n_kv + 8*ubatch.n_tokens);
+             ggml_set_input(attn_mask.tree);
+             ggml_set_name(attn_mask.tree, "attn_inp_tree_mask");
+-            attn_mask.raw = ggml_tree_mask(ctx, attn_mask.tree, ubatch.n_tokens, mctx->get_n_swa());
++            attn_mask.raw = ggml_tree_mask(ctx, attn_mask.tree, ubatch.n_tokens, ubatch.n_seqs_unq, mctx->get_n_swa());
++            if (blocks) {
++                attn_mask.blocks = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_blocks);
++                ggml_set_input(attn_mask.blocks);
++                ggml_set_name(attn_mask.blocks, "attn_inp_blocks");
++            }
+             return attn_mask;
+         }
+         if (allow_compact && can_use_compact_attn_mask(mctx, ubatch, cparams)) {
+             attn_mask.kv_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, attn_mask.n_kv);
+             ggml_set_input(attn_mask.kv_pos);
+             ggml_set_name(attn_mask.kv_pos, "attn_inp_kv_pos");
+-            attn_mask.q_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, ubatch.n_tokens);
++            attn_mask.q_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, ubatch.n_tokens + n_blocks);
+             ggml_set_input(attn_mask.q_pos);
+             ggml_set_name(attn_mask.q_pos, "attn_inp_q_pos");
+             return attn_mask;
+@@ -3365,7 +3389,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+          ggml_tensor * v_scale,
+          ggml_tensor * kv_pos,
+          ggml_tensor * q_pos,
+-             int32_t n_swa) const {
++             int32_t n_swa,
++         ggml_tensor * blocks) const {
+     const bool v_trans = v->nb[1] > v->nb[2];
+ 
+     // split the batch into streams if needed
+@@ -3417,6 +3442,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+         }
+         if (compact_mask) {
+             ggml_flash_attn_ext_set_attn_pos(cur, kv_pos, q_pos, n_swa);
++        } else if (blocks) {
++            ggml_flash_attn_ext_set_blocks(cur, blocks);
+         }
+         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
+ 
+@@ -4022,7 +4049,7 @@ static ggml_tensor * build_attn_iswa_impl(
+     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
+ 
+     ggml_tensor * cur = gctx.build_attn_mha(q, k, v, attn_mask.raw, attn_mask.rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
+-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), attn_mask.kv_pos, attn_mask.q_pos, mctx_cur->get_n_swa());
++            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), attn_mask.kv_pos, attn_mask.q_pos, mctx_cur->get_n_swa(), attn_mask.blocks);
+     gctx.cb(cur, "kqv_out", il);
+ 
+     if (v_rot) {
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index bfdec5c..b42b0a2 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -400,7 +400,8 @@ struct llm_attn_mask {
+     ggml_tensor * rows = nullptr; // I32 [n_kv_rows, n_slices]
+     ggml_tensor * tree = nullptr; // I32, input of ggml_tree_mask if raw is expanded on the device
+     ggml_tensor * kv_pos = nullptr; // I32 [n_kv], cell position or -1: compact mask
+-    ggml_tensor * q_pos  = nullptr; // I32 [n_tokens], query position
++    ggml_tensor * q_pos  = nullptr; // I32 [n_tokens], query position, followed by the block lists if they are used
++    ggml_tensor * blocks = nullptr; // I32, block lists of a tree mask, see llama_kv_cache::set_input_blocks()
+     uint32_t      n_kv = 0;
+ 
+     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
+@@ -1403,7 +1404,8 @@ struct llm_graph_context {
+             ggml_tensor * v_scale = nullptr,
+             ggml_tensor * kv_pos = nullptr,
+             ggml_tensor * q_pos = nullptr,
+-                int32_t n_swa = 0) const;
++                int32_t n_swa = 0,
++            ggml_tensor * blocks = nullptr) const;
+ 
+     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
+ 
+diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
+index 4feab9e..bf26f30 100644
+--- a/src/llama-kv-cache-iswa.cpp
++++ b/src/llama-kv-cache-iswa.cpp
+@@ -207,6 +207,10 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
+ 
+     // if it fails, try equal split
+     do {
++        if (unified && balloc.has_tree()) {
++            break; // it would tear the trees of several sequences apart
++        }
++
+         balloc.split_reset();
+ 
+         std::vector<llama_ubatch> ubatches;
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 1efe7e7..ea9ad37 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -616,14 +616,17 @@ bool llama_kv_cache::seq_keep_batch(llama_seq_id seq_id, const int32_t * idxs, i
+         return true;
+     }
+ 
+-    if (n_stream != 1 || last_cells.empty()) {
++    const auto it_last = seq_last_cells.find(seq_id);
++    if (n_stream != 1 || it_last == seq_last_cells.end() || it_last->second.empty()) {
+         return false;
+     }
++    auto & seq_cells = it_last->second;
+ 
+     auto & cells = v_cells[0];
+     auto & head  = v_heads[0];
+ 
+-    for (const auto & [idx, cell] : last_cells) {
++    for (int32_t idx = 0; idx < (int32_t) seq_cells.size(); ++idx) {
++        const uint32_t cell = seq_cells[idx];
+         if (std::find(idxs, idxs + n_idxs, idx) != idxs + n_idxs) {
+             continue;
+         }
+@@ -634,7 +637,7 @@ bool llama_kv_cache::seq_keep_batch(llama_seq_id seq_id, const int32_t * idxs, i
+         }
+     }
+ 
+-    last_cells.clear();
++    seq_cells.clear();
+ 
+     // env LLAMA_TREE_CHECK=1: one cell per position is left, without gaps
+     static const bool check = getenv("LLAMA_TREE_CHECK") && atoi(getenv("LLAMA_TREE_CHECK")) != 0;
+@@ -1296,6 +1299,14 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
+         for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+             last_cells.emplace_back(ubatch.data->batch_idxs[i], sinfo.idxs[0][i]);
+         }
++        for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
++            seq_last_cells[ubatch.seq_id_unq[s]].clear();
++        }
++        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++            if (ubatch.n_seq_id[i] == 1) {
++                seq_last_cells[ubatch.seq_id[i][0]].push_back(sinfo.idxs[0][i]);
++            }
++        }
+     }
+ 
+     // move the head at the end of the slot
+@@ -1416,6 +1427,63 @@ bool llama_kv_cache::can_use_compact_mask(const llama_ubatch & ubatch, bool flas
+         (swa_type == LLAMA_SWA_TYPE_NONE || swa_type == LLAMA_SWA_TYPE_STANDARD);
+ }
+ 
++bool llama_kv_cache::use_blocks(const llama_ubatch & ubatch, bool flash_attn, bool causal_attn) const {
++    if (can_use_compact_mask(ubatch, flash_attn, causal_attn)) {
++        return true;
++    }
++    if (!flash_attn || !causal_attn || !use_tree_mask(ubatch) || type_k() != GGML_TYPE_Q8_0 || type_v() != GGML_TYPE_Q8_0) {
++        return false;
++    }
++    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++        if (ubatch.n_seq_id[i] != 1) {
++            return false;
++        }
++    }
++    return true;
++}
++
++// one list index per group of 4 tokens, the length of each list, then one list of at most n_kv/64 blocks per sequence
++int64_t llama_kv_cache::get_n_blocks_input(const llama_ubatch & ubatch, uint32_t n_kv) {
++    return (ubatch.n_tokens + 3)/4 + (int64_t) ubatch.n_seqs_unq*(1 + (n_kv + 63)/64);
++}
++
++void llama_kv_cache::set_input_blocks(int32_t * data, uint32_t n_kv, const llama_ubatch & ubatch) const {
++    const uint32_t n_groups = (ubatch.n_tokens + 3)/4;
++    const uint32_t n_lists  = ubatch.n_seqs_unq;
++    const uint32_t n_max    = (n_kv + 63)/64;
++
++    int32_t * count = data  + n_groups;
++    int32_t * lists = count + n_lists;
++
++    const auto & cells = v_cells[0];
++
++    bool uniform = true;
++    for (uint32_t g = 0; g < n_groups; ++g) {
++        const llama_seq_id seq_id = ubatch.seq_id[4*g][0];
++        for (uint32_t i = 4*g; i < std::min(4*g + 4, ubatch.n_tokens); ++i) {
++            uniform &= ubatch.seq_id[i][0] == seq_id;
++        }
++        data[g] = ubatch.seq_idx[seq_id];
++    }
++
++    for (uint32_t s = 0; s < n_lists; ++s) {
++        count[s] = cells.get_seq_blocks(ubatch.seq_id_unq[s], lists + (size_t) s*n_max, n_kv);
++    }
++
++    if (!uniform) { // the blocks of all sequences for everyone, the mask hides the rest
++        std::vector<int32_t> all;
++        for (uint32_t s = 0; s < n_lists; ++s) {
++            all.insert(all.end(), lists + (size_t) s*n_max, lists + (size_t) s*n_max + count[s]);
++        }
++        std::sort(all.begin(), all.end());
++        all.erase(std::unique(all.begin(), all.end()), all.end());
++        GGML_ASSERT(all.size() <= n_max);
++        std::copy(all.begin(), all.end(), lists);
++        count[0] = (int32_t) all.size();
++        std::fill_n(data, n_groups, 0);
++    }
++}
++
+ int32_t llama_kv_cache::get_n_swa() const {
+     return swa_type == LLAMA_SWA_TYPE_NONE ? 0 : n_swa;
+ }
+@@ -2046,8 +2114,19 @@ static void set_input_attn_mask_tree(const args_set_input_attn_mask & args, cons
+ 
+     const T mask_drop = llama_cast<T>(-INFINITY);
+ 
++    // entries that belong to no tree (f.ex. the prompt of another sequence) keep the plain causal mask
++    std::vector<uint8_t> in_tree(n_tokens, 0);
++    for (int64_t i = 0; i < n_tokens; ++i) {
++        if (parent[i] >= 0) {
++            in_tree[i] = in_tree[parent[i]] = 1;
++        }
++    }
++
+     std::vector<uint8_t> anc(n_tokens*n_tokens, 0);
+     for (int64_t i = 0; i < n_tokens; ++i) {
++        if (!in_tree[i]) {
++            continue;
++        }
+         if (parent[i] >= 0) {
+             std::copy_n(anc.begin() + parent[i]*n_tokens, n_tokens, anc.begin() + i*n_tokens);
+         }
+@@ -2079,7 +2158,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
+         GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.q_pos->buffer));
+         GGML_ASSERT(causal_attn && n_stream == 1);
+         GGML_ASSERT(ubatch->n_seqs_unq == 1);
+-        GGML_ASSERT(ubatch->n_tokens == (uint32_t) attn_mask.q_pos->ne[0]);
++        GGML_ASSERT(ubatch->n_tokens <= (uint32_t) attn_mask.q_pos->ne[0]);
+ 
+         int32_t * pos = (int32_t *) attn_mask.kv_pos->data;
+         v_cells[0].get_seq_pos(ubatch->seq_id[0][0], pos, (uint32_t) attn_mask.kv_pos->ne[0]);
+@@ -2088,6 +2167,9 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
+         for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+             qp[i] = ubatch->pos[i];
+         }
++        if (attn_mask.q_pos->ne[0] > (int64_t) ubatch->n_tokens) {
++            set_input_blocks(qp + ubatch->n_tokens, (uint32_t) attn_mask.kv_pos->ne[0], *ubatch);
++        }
+         return;
+     }
+ 
+@@ -2110,22 +2192,45 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
+             GGML_ASSERT(causal_attn && "draft trees need causal attention");
+             GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.tree->buffer) && last_cells.size() == ubatch->n_tokens);
+ 
++            const uint32_t n_seqs = ubatch->n_seqs_unq;
++
+             int32_t * data = (int32_t *) attn_mask.tree->data;
+-            v_cells[0].get_seq_pos(ubatch->seq_id[0][0], data, attn_mask.n_kv);
++            for (uint32_t s = 0; s < n_seqs; ++s) {
++                v_cells[0].get_seq_pos(ubatch->seq_id_unq[s], data + (size_t) s*attn_mask.n_kv, attn_mask.n_kv);
++            }
++
++            // the lowest position of each sequence, no cell below it was written by this ubatch
++            std::vector<int32_t> p0(n_seqs, INT32_MAX);
++            uint64_t trees = 0; // entries of a tree
++            for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
++                int32_t & p = p0[ubatch->seq_idx[ubatch->seq_id[i][0]]];
++                p = std::min(p, ubatch->pos[i]);
++                if (ubatch->tree_parent[i] >= 0) {
++                    trees |= 1ull << i | 1ull << ubatch->tree_parent[i];
++                }
++            }
+ 
+             uint64_t anc[64];
+             for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+                 const int32_t p = ubatch->tree_parent[i];
+-                GGML_ASSERT(ubatch->pos[i] >= ubatch->pos[0]);
+-                anc[i] = (p >= 0 ? anc[p] : 0) | 1ull << i;
++                const int32_t s = ubatch->seq_idx[ubatch->seq_id[i][0]];
++                // an entry outside of a tree sees everything its position allows, cells of other sequences have no position here
++                anc[i] = !(trees >> i & 1) ? ~0ull : (p >= 0 ? anc[p] : 0) | 1ull << i;
+ 
+-                int32_t * t = data + attn_mask.n_kv + 4*i;
++                int32_t * t = data + (size_t) n_seqs*attn_mask.n_kv + 8*i;
+                 t[0] = ubatch->pos[i];
+                 t[1] = last_cells[i].second;
+                 t[2] = (int32_t) (uint32_t)  anc[i];
+                 t[3] = (int32_t) (uint32_t) (anc[i] >> 32);
++                t[4] = s;
++                t[5] = p0[s];
++                t[6] = 0;
++                t[7] = 0;
+             }
+         }
++        if (attn_mask.blocks && attn_mask.blocks->buffer) {
++            set_input_blocks((int32_t *) attn_mask.blocks->data, attn_mask.n_kv, *ubatch);
++        }
+         return;
+     }
+ 
+@@ -3427,6 +3532,10 @@ bool llama_kv_cache_context::can_use_compact_mask(const llama_ubatch & ubatch, b
+     return kv->can_use_compact_mask(ubatch, flash_attn, causal_attn);
+ }
+ 
++bool llama_kv_cache_context::use_blocks(const llama_ubatch & ubatch, bool flash_attn, bool causal_attn) const {
++    return kv->use_blocks(ubatch, flash_attn, causal_attn);
++}
++
+ int32_t llama_kv_cache_context::get_n_swa() const {
+     return kv->get_n_swa();
+ }
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index c714e56..3b88569 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -199,6 +199,13 @@ public:
+     bool    can_use_compact_mask(const llama_ubatch & ubatch, bool flash_attn, bool causal_attn) const;
+     int32_t get_n_swa() const; // 0: no window
+ 
++    // the attention kernel of Muse Glimmer can skip the 64-cell blocks without cells of the sequence of a query,
++    // so a unified cache with several sequences does not need the row lists (see ggml_flash_attn_ext_set_blocks())
++    bool use_blocks(const llama_ubatch & ubatch, bool flash_attn, bool causal_attn) const;
++
++    static int64_t get_n_blocks_input(const llama_ubatch & ubatch, uint32_t n_kv);
++    void set_input_blocks(int32_t * data, uint32_t n_kv, const llama_ubatch & ubatch) const;
++
+     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
+     // the ubatch splits into n_slices groups of tokens with one sequence each
+     // if it cannot (f.ex. interleaved or coupled sequences), it is a single slice over the cells of all its sequences
+@@ -331,6 +338,9 @@ private:
+     // (batch index, cell) of every entry of the last applied ubatch, see seq_keep_batch() and the tree mask
+     std::vector<std::pair<int32_t, uint32_t>> last_cells;
+ 
++    // cells of the entries of each sequence in the last applied ubatch that had any, in batch order, see seq_keep_batch()
++    std::unordered_map<llama_seq_id, std::vector<uint32_t>> seq_last_cells;
++
+     // env: LLAMA_KV_CACHE_DEBUG
+     int debug = 0;
+ 
+@@ -443,6 +453,7 @@ public:
+     bool    use_tree_mask(const llama_ubatch & ubatch) const;
+     bool    can_use_compact_mask(const llama_ubatch & ubatch, bool flash_attn, bool causal_attn) const;
+     int32_t get_n_swa() const;
++    bool    use_blocks(const llama_ubatch & ubatch, bool flash_attn, bool causal_attn) const;
+     uint32_t get_n_kv_rows() const;
+ 
+     ggml_type type_k() const;
+diff --git a/src/llama-kv-cells.h b/src/llama-kv-cells.h
+index 39308e9..d7226c2 100644
+--- a/src/llama-kv-cells.h
++++ b/src/llama-kv-cells.h
+@@ -137,6 +137,19 @@ public:
+         }
+     }
+ 
++    // the blocks of 64 cells (below cell n) that hold at least one cell of the sequence, in order; returns their number
++    int32_t get_seq_blocks(llama_seq_id seq_id, int32_t * dst, uint32_t n) const {
++        const auto & bits = seq_bits[seq_id];
++        const uint32_t n_words = std::min<uint32_t>(bits.size(), (n + 63)/64);
++        int32_t res = 0;
++        for (uint32_t w = 0; w < n_words; ++w) {
++            if (bits[w] != 0) {
++                dst[res++] = (int32_t) w;
++            }
++        }
++        return res;
++    }
++
+     uint32_t get_used() const {
+         return used.size();
+     }
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 3f750ac..86ac9d7 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -238,6 +238,14 @@ struct server_batch {
+ 
+     // remove the entries of a slot from index `from` on, only for slots that feed tokens, not embeddings
+     void remove_slot(int32_t id_slot, int32_t from) {
++        // the entries of a slot are contiguous, so a parent moves as far as its child
++        for (int32_t i = from, n_removed = 0; i < size(); i++) {
++            if (tokens[i].id_slot == id_slot) {
++                n_removed++;
++            } else if (tokens[i].tree_parent >= 0) {
++                tokens[i].tree_parent -= n_removed;
++            }
++        }
+         tokens.erase(std::remove_if(tokens.begin() + from, tokens.end(), [&](const auto & t) {
+             GGML_ASSERT(t.id_slot != id_slot || t.i_embd < 0);
+             return t.id_slot == id_slot;
+@@ -4216,6 +4224,36 @@ private:
+         std::vector<server_slot *> generating;
+         std::vector<server_slot *> drafting;
+ 
++        // nodes of the draft tree of each slot, 0: linear drafts
++        const int32_t n_tree_slot = [&]() {
++            const int32_t n_tree = common_draft_tree_n();
++            if (n_tree == 0 || slots.size() == 1) {
++                return n_tree;
++            }
++            if (!params_base.kv_unified) {
++                return 0;
++            }
++            int32_t n_gen  = 0;
++            int64_t n_used = 0;
++            bool    others = false; // prompts that may join the batch
++            for (const auto & slot : slots) {
++                n_gen  += slot.state == SLOT_STATE_GENERATING;
++                others |= slot.state != SLOT_STATE_GENERATING && slot.state != SLOT_STATE_IDLE;
++                n_used += slot.prompt.n_tokens();
++            }
++            if (n_gen == 0) {
++                return 0;
++            }
++            // the trees have to fit in one ubatch of the size that the fast kernels take
++            // env SPEC_TREE_TOTAL: nodes of all trees of a batch. Above 32 the kernels read the weights twice (RTX 3090: 45 instead of 20 ms)
++            static const int32_t n_total = [] { const char * e = getenv("SPEC_TREE_TOTAL"); return e ? atoi(e) : 32; }();
++            const int32_t n_max = std::min<int32_t>(std::min(64, std::max(n_total, 8*n_gen)), llama_n_ubatch(ctx_tgt));
++            const int32_t n_res = std::min(n_tree, n_max/n_gen/8*8);
++            // a batch with trees must not fail for lack of cells: it cannot be retried in smaller parts
++            const int64_t n_need = (int64_t) n_gen*n_res + (others ? llama_n_batch(ctx_tgt) : 0) + 256;
++            return n_res >= 8 && (int64_t) llama_n_ctx(ctx_tgt) - n_used >= n_need ? n_res : 0;
++        }();
++
+         // determine which slots are generating and drafting
+         iterate(slots, [&](server_slot & slot) {
+             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+@@ -4271,8 +4309,9 @@ private:
+                         const bool spec_reject = slot.use_spec_rejection();
+ 
+                         // a tree has one batch entry per node and is committed by cell, which needs a KV cache for itself
+-                        const int32_t n_tree = common_draft_tree_n();
+-                        const bool use_tree = n_tree > 0 && slots.size() == 1 && slot.n_ctx - slot.prompt.n_tokens() > n_tree &&
++                        // several slots share one unified cache and one batch of at most 64 rows, the size the fast kernels take
++                        const int32_t n_tree = n_tree_slot;
++                        const bool use_tree = n_tree > 0 && slot.n_ctx - slot.prompt.n_tokens() > n_tree &&
+                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
+                             common_speculative_get_synth_probs(spec.get()).empty();
+ 
+@@ -4290,6 +4329,7 @@ private:
+                             /* .temp     = */ slot.task->params.sampling.temp,
+                             /* .seed     = */ slot.task->params.sampling.seed,
+                             /* .result_tree = */ use_tree ? &slot.spec_tree : nullptr,
++                            /* .n_tree_max  = */ n_tree,
+                             /* .entropy  = */ n_ent ? std::accumulate(ent.end() - n_ent, ent.end(), 0.0f)/n_ent : 0.3f,
+                         };
+ 
+@@ -5453,6 +5493,7 @@ private:
+ 
+             // batch indices of the draft tokens, used to get the token probabilities below
+             auto spec_i_batch = std::move(slot.spec_i_batch);
++            const int32_t i_root = spec_i_batch[0];
+ 
+             const auto spec_tree = std::move(slot.spec_tree);
+             slot.spec_tree.clear();
+@@ -5579,7 +5620,14 @@ private:
+                 slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+             } else {
+                 // rejected nodes share their positions with accepted ones, so they go by cell
++                // counted from the first entry of the slot: the injection into the drafter has one batch per sequence
++                for (auto & i : spec_i_batch) {
++                    i -= i_root;
++                }
+                 slot.mem.seq_keep_batch(slot.id, spec_i_batch);
++                for (auto & i : spec_i_batch) {
++                    i += i_root;
++                }
+             }
+             lp_rm.end();
+             ggml_lprof_scope lp_tok("srv", "4d_process_tokens");

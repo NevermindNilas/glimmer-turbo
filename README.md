@@ -136,6 +136,7 @@ Already have the two model files? `MODELS=/path/to/folder ./install.sh`, and the
 | `GLIMMER_ATTN_W8` | 0 | 1 uses a different attention schedule for long contexts (by ApatheticMioz), same output. Measured 1 to 4 % faster on two other RTX 3090s and 2 to 6 % slower on mine, so try both |
 | `GLIMMER_MASK_FREE` | 1 | compares token positions on the GPU instead of storing a large attention mask (by ApatheticMioz), same output. Saves about 700 MB of VRAM at 524288 context, less at smaller sizes. 0 turns it off |
 | `GLIMMER_CHAT_CACHE` | 1 | for several chats with a long shared system prompt: keeps them in the prompt cache so that switching between them reads less again. 0 uses llama.cpp's cache rules |
+| `SPEC_TREE_TOTAL` | 32 | with several slots: how many guesses all draft trees of one step may have together. Above 32 the kernels read the weights twice |
 
 To keep chats over a restart of the server, create a private folder once with `mkdir -p -m 700 ~/.cache/glimmer-prompts`, then use
 `./run.sh --cache-disk ~/.cache/glimmer-prompts --cache-disk-max-size 6144`. Stop the server with Ctrl+C (once) and it saves them;
@@ -193,7 +194,9 @@ output layer (averages and six main directions of its hidden state). They contai
 
 ## Limits
 
-- One request at a time gets the full speed. With `-np 2` or more the server falls back to plain drafts.
+- One request at a time gets the full speed. Several requests share the 32 guesses of a step, and each needs a tree of at least 8, so
+  `-np 4` is the most that keeps them within 32. Trees with several slots need a unified cache (`./run.sh -np 3 -kvu`, `CTX` is then
+  shared by all slots); without `-kvu` the server falls back to plain drafts.
 - The fast paths are written for Muse Glimmer 1.5 INT4 with its DFlash2 drafter and a q8_0 cache. Other models and settings
   run on normal llama.cpp code.
 - Images and video only got a quick test (one image, one short video, both read correctly). They need Meta's `mmproj` file, which
