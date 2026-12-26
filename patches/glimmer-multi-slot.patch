@@ -1,5 +1,5 @@
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index c4b63ad..e0e4df6 100644
+index c4b63ad47..e0e4df63b 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -1870,6 +1870,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
@@ -13,7 +13,7 @@ index c4b63ad..e0e4df6 100644
          auto & rng     = dflash2_rng[seq_id];
          auto & builder = tree_builders[seq_id];
 diff --git a/common/speculative.h b/common/speculative.h
-index b40c171..a05bcb2 100644
+index b40c17193..a05bcb285 100644
 --- a/common/speculative.h
 +++ b/common/speculative.h
 @@ -83,6 +83,9 @@ struct common_speculative_draft_params {
@@ -27,7 +27,7 @@ index b40c171..a05bcb2 100644
      float entropy = 0.3f;
  };
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index fe37da6..56adc40 100644
+index fe37da659..56adc4047 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -2346,6 +2346,13 @@ extern "C" {
@@ -62,7 +62,7 @@ index fe37da6..56adc40 100644
  
      // DSA lightning indexer
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index 58c461d..7702b46 100644
+index 58c461d69..7702b460a 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
 @@ -12952,14 +12952,15 @@ void ggml_compute_forward_fwht(const ggml_compute_params * params, ggml_tensor *
@@ -94,7 +94,7 @@ index 58c461d..7702b46 100644
          }
      }
 diff --git a/ggml/src/ggml-cuda/smallops-fattn.cuh b/ggml/src/ggml-cuda/smallops-fattn.cuh
-index 963dbc4..9ea2045 100644
+index 963dbc470..9ea2045a8 100644
 --- a/ggml/src/ggml-cuda/smallops-fattn.cuh
 +++ b/ggml/src/ggml-cuda/smallops-fattn.cuh
 @@ -166,11 +166,18 @@ static __device__ __forceinline__ void so_load_mask(const half * mask, half2 * m
@@ -228,7 +228,7 @@ index 963dbc4..9ea2045 100644
  
  // sums the parts of head i, undoes the Hadamard rotation of V and applies the sigmoid gate: r = H(VKQ)*sigmoid(gate)
 diff --git a/ggml/src/ggml-cuda/smallops.cu b/ggml/src/ggml-cuda/smallops.cu
-index 808accb..9ef3e85 100644
+index 808accb8a..9ef3e8542 100644
 --- a/ggml/src/ggml-cuda/smallops.cu
 +++ b/ggml/src/ggml-cuda/smallops.cu
 @@ -343,6 +343,9 @@ static int so_fuse_attn(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgr
@@ -332,7 +332,7 @@ index 808accb..9ef3e85 100644
  }
  
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 02cf7f6..1f5a69f 100644
+index 02cf7f60c..1f5a69f1e 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -5681,7 +5681,7 @@ void ggml_flash_attn_ext_set_attn_pos(
@@ -381,7 +381,7 @@ index 02cf7f6..1f5a69f 100644
      result->op     = GGML_OP_TREE_MASK;
      result->src[0] = a;
 diff --git a/src/llama-batch.h b/src/llama-batch.h
-index 9a02c0b..f9cd035 100644
+index 9a02c0b72..f9cd03518 100644
 --- a/src/llama-batch.h
 +++ b/src/llama-batch.h
 @@ -196,6 +196,7 @@ public:
@@ -393,7 +393,7 @@ index 9a02c0b..f9cd035 100644
      bool     has_spans()   const;
      uint32_t get_n_spans() const;
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 015abfc..16e88ea 100644
+index 015abfc02..16e88ea6c 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -771,7 +771,8 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
@@ -407,7 +407,7 @@ index 015abfc..16e88ea 100644
          if (cparams.fused_kv_rows && cparams.kv_unified) {
              for (const auto & node : get_gf_res_reserve()->get_fused_nodes()) {
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 5ee2971..af6f37f 100644
+index 5ee29714e..af6f37f42 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -51,12 +51,17 @@ static bool can_use_compact_attn_mask(
@@ -527,7 +527,7 @@ index 5ee2971..af6f37f 100644
  
      if (v_rot) {
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index bfdec5c..b42b0a2 100644
+index bfdec5c4d..b42b0a2c3 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
 @@ -400,7 +400,8 @@ struct llm_attn_mask {
@@ -551,10 +551,22 @@ index bfdec5c..b42b0a2 100644
      llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
  
 diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
-index 4feab9e..bf26f30 100644
+index 4feab9e9a..07eb4e8db 100644
 --- a/src/llama-kv-cache-iswa.cpp
 +++ b/src/llama-kv-cache-iswa.cpp
-@@ -207,6 +207,10 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
+@@ -70,7 +70,10 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+ 
+     // note: the SWA cache is always padded to 256 for performance
+     //       https://github.com/ggml-org/llama.cpp/issues/17037
+-    uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch), 256);
++    // several sequences: the nodes of a draft tree share positions, so until a tree is committed (or dropped, if its request was
++    // cancelled) its sequence holds up to 64 cells more than its window. Without room for them a step fails although every window fits
++    const uint32_t n_tree = unified && n_seq_max > 1 ? 64 : 0;
++    uint32_t size_swa = GGML_PAD(std::min(size_base, (hparams.n_swa + n_tree)*(unified ? n_seq_max : 1) + n_ubatch), 256);
+ 
+     // when using full-size SWA cache, we set the SWA cache size to be equal to the base cache size
+     if (swa_full) {
+@@ -207,6 +210,10 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
  
      // if it fails, try equal split
      do {
@@ -566,7 +578,7 @@ index 4feab9e..bf26f30 100644
  
          std::vector<llama_ubatch> ubatches;
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 1efe7e7..ea9ad37 100644
+index 1efe7e717..b083dbd23 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -616,14 +616,17 @@ bool llama_kv_cache::seq_keep_batch(llama_seq_id seq_id, const int32_t * idxs, i
@@ -613,7 +625,7 @@ index 1efe7e7..ea9ad37 100644
      }
  
      // move the head at the end of the slot
-@@ -1416,6 +1427,63 @@ bool llama_kv_cache::can_use_compact_mask(const llama_ubatch & ubatch, bool flas
+@@ -1416,12 +1427,70 @@ bool llama_kv_cache::can_use_compact_mask(const llama_ubatch & ubatch, bool flas
          (swa_type == LLAMA_SWA_TYPE_NONE || swa_type == LLAMA_SWA_TYPE_STANDARD);
  }
  
@@ -677,7 +689,15 @@ index 1efe7e7..ea9ad37 100644
  int32_t llama_kv_cache::get_n_swa() const {
      return swa_type == LLAMA_SWA_TYPE_NONE ? 0 : n_swa;
  }
-@@ -2046,8 +2114,19 @@ static void set_input_attn_mask_tree(const args_set_input_attn_mask & args, cons
+ 
+ uint32_t llama_kv_cache::get_n_kv_slices(const llama_ubatch & ubatch) {
+-    if (ubatch.n_seqs_unq == 1) {
++    // the mask of a draft tree is written for a single slice
++    if (ubatch.n_seqs_unq == 1 || ubatch.tree_parent) {
+         return 1;
+     }
+ 
+@@ -2046,8 +2115,19 @@ static void set_input_attn_mask_tree(const args_set_input_attn_mask & args, cons
  
      const T mask_drop = llama_cast<T>(-INFINITY);
  
@@ -697,7 +717,7 @@ index 1efe7e7..ea9ad37 100644
          if (parent[i] >= 0) {
              std::copy_n(anc.begin() + parent[i]*n_tokens, n_tokens, anc.begin() + i*n_tokens);
          }
-@@ -2079,7 +2158,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
+@@ -2079,7 +2159,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
          GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.q_pos->buffer));
          GGML_ASSERT(causal_attn && n_stream == 1);
          GGML_ASSERT(ubatch->n_seqs_unq == 1);
@@ -706,7 +726,7 @@ index 1efe7e7..ea9ad37 100644
  
          int32_t * pos = (int32_t *) attn_mask.kv_pos->data;
          v_cells[0].get_seq_pos(ubatch->seq_id[0][0], pos, (uint32_t) attn_mask.kv_pos->ne[0]);
-@@ -2088,6 +2167,9 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
+@@ -2088,6 +2168,9 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
          for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
              qp[i] = ubatch->pos[i];
          }
@@ -716,7 +736,7 @@ index 1efe7e7..ea9ad37 100644
          return;
      }
  
-@@ -2110,22 +2192,45 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
+@@ -2110,22 +2193,45 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
              GGML_ASSERT(causal_attn && "draft trees need causal attention");
              GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.tree->buffer) && last_cells.size() == ubatch->n_tokens);
  
@@ -766,7 +786,7 @@ index 1efe7e7..ea9ad37 100644
          return;
      }
  
-@@ -3427,6 +3532,10 @@ bool llama_kv_cache_context::can_use_compact_mask(const llama_ubatch & ubatch, b
+@@ -3427,6 +3533,10 @@ bool llama_kv_cache_context::can_use_compact_mask(const llama_ubatch & ubatch, b
      return kv->can_use_compact_mask(ubatch, flash_attn, causal_attn);
  }
  
@@ -778,7 +798,7 @@ index 1efe7e7..ea9ad37 100644
      return kv->get_n_swa();
  }
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index c714e56..3b88569 100644
+index c714e56cb..3b8856919 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -199,6 +199,13 @@ public:
@@ -814,7 +834,7 @@ index c714e56..3b88569 100644
  
      ggml_type type_k() const;
 diff --git a/src/llama-kv-cells.h b/src/llama-kv-cells.h
-index 39308e9..d7226c2 100644
+index 39308e9be..d7226c2b8 100644
 --- a/src/llama-kv-cells.h
 +++ b/src/llama-kv-cells.h
 @@ -137,6 +137,19 @@ public:
@@ -838,7 +858,7 @@ index 39308e9..d7226c2 100644
          return used.size();
      }
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 3f750ac..86ac9d7 100644
+index 3f750ac1c..404b2c3f3 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -238,6 +238,14 @@ struct server_batch {
@@ -913,6 +933,30 @@ index 3f750ac..86ac9d7 100644
                              /* .entropy  = */ n_ent ? std::accumulate(ent.end() - n_ent, ent.end(), 0.0f)/n_ent : 0.3f,
                          };
  
+@@ -5082,9 +5122,10 @@ private:
+         GGML_ASSERT(off >= 0 && off < batch.size());
+ 
+         // tokens of each slot in the batch that are not decoded yet
++        // without the nodes of a draft tree, prompt.tokens gets them when they are accepted (see handle_last_sampled_token())
+         std::vector<int32_t> n_undecoded;
+         for (const auto & slot : slots) {
+-            n_undecoded.push_back((int32_t) std::count_if(batch.tokens.begin() + off, batch.tokens.end(), [&](const auto & t) { return t.id_slot == slot.id; }));
++            n_undecoded.push_back((int32_t) std::count_if(batch.tokens.begin() + off, batch.tokens.end(), [&](const auto & t) { return t.id_slot == slot.id && t.tree_parent < 0; }));
+         }
+ 
+         const int id_victim = slot_sched.select_preempt_victim(get_slot_infos(), batch.tokens[off].id_slot, n_undecoded);
+@@ -5112,10 +5153,9 @@ private:
+             }
+         }
+ 
+-        const int32_t n_removed = n_removed_before(batch.size());
+         batch.remove_slot(victim->id, off);
+ 
+-        victim->prompt.tokens.keep_first(victim->prompt.n_tokens() - n_removed);
++        victim->prompt.tokens.keep_first(victim->prompt.n_tokens() - n_undecoded[victim - slots.data()]);
+ 
+         // the drafts were in the entries removed above, they are made again after resuming
+         if (victim->can_speculate()) {
 @@ -5453,6 +5493,7 @@ private:
  
              // batch indices of the draft tokens, used to get the token probabilities below
