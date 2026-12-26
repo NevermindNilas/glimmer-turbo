@@ -11,8 +11,8 @@ you can run yourself. You get the normal llama.cpp server: web UI and OpenAI-com
 ## Benchmarks
 
 RTX 3090, Core i7-13700K, CachyOS Linux, 2026-12-19. The card has a mild tune (custom voltage curve, 365 W limit, memory at
-10,126 instead of 9,751 MHz) that was the same in every run, so a stock card will be a little slower in all columns. A desktop
-and a browser were open during the public test. All columns use the same llama.cpp commit, the same
+10,126 instead of 9,751 MHz) that was the same in every run. A desktop and a browser were open during the public test. Two users with an RTX 3090 and
+no desktop measured about the same total for glimmer-turbo (195 and 202 instead of 192). All columns use the same llama.cpp commit, the same
 official INT4 model and drafter files, 262,144 tokens of context with a q8_0 cache, and the sampling Meta recommends
 (temperature 1, top-p 0.95, top-k 64). Speeds are generated tokens per second, without prompt reading.
 
@@ -133,10 +133,11 @@ Already have the two model files? `MODELS=/path/to/folder ./install.sh`, and the
 | `PORT` | 8080 | |
 | `TREE` | 1 | 0 uses a plain chain of drafts instead of a tree |
 | `MODELS` | `./models` | folder of the model files |
-| `GLIMMER_ATTN_W8` | 0 | 1 uses a different attention schedule for long contexts (by ApatheticMioz), same output. Measured 1 to 4 % faster on two other RTX 3090s and 2 to 6 % slower on mine, so try both |
+| `GLIMMER_ATTN_W8` | 0 | 1 uses a different attention schedule (by ApatheticMioz), same output. It does nothing below about 7,000 tokens of context. Measured 1 to 4 % faster on two other RTX 3090s and 2 to 6 % slower on mine, so try both |
 | `GLIMMER_MASK_FREE` | 1 | compares token positions on the GPU instead of storing a large attention mask (by ApatheticMioz), same output. Saves about 700 MB of VRAM at 524288 context, less at smaller sizes. 0 turns it off |
 | `GLIMMER_CHAT_CACHE` | 1 | for several chats with a long shared system prompt: keeps them in the prompt cache so that switching between them reads less again. 0 uses llama.cpp's cache rules |
-| `GGML_CUDA_U4_PROMPT_BITS` | not set | reads prompts faster by rounding the inputs of the weight multiplications to 8 instead of 12 bits, only in batches of more than 64 tokens. Recommended: `8,12,12` (only the up and gate matrices), about 14 % faster. `8` (all matrices) is about 30 % faster but clearly less accurate. **Both change the output a little**, see [below](#does-it-change-the-output) |
+| `SPEC_TREE_TOTAL` | 32 | with several slots: how many guesses all draft trees of one step may have together. Above 32 the kernels read the weights twice |
+| `GGML_CUDA_U4_PROMPT_BITS` | not set | `8,12,12` reads prompts about 15 % faster by rounding part of the calculation to 8 instead of 12 bits (by KarmaKomodo). `8` rounds all of it: about 30 % faster, but clearly less accurate. **Both change the output a little**, see [below](#does-it-change-the-output) |
 
 To keep chats over a restart of the server, create a private folder once with `mkdir -p -m 700 ~/.cache/glimmer-prompts`, then use
 `./run.sh --cache-disk ~/.cache/glimmer-prompts --cache-disk-max-size 6144`. Stop the server with Ctrl+C (once) and it saves them;
@@ -168,6 +169,8 @@ python3 bench/bench.py --compare stock turbo mycard
 - **Smaller, faster weights.** Every block of 256 weights in Meta's INT4 file uses a single scale and offset, but the format
   stores eight. The patch checks this while loading, keeps the same values in 133 instead of 144 bytes and multiplies them
   on the GPU's INT4 tensor cores. One pass over 16 tokens drops from 31 to 19 ms, and 1.1 GB of VRAM is freed.
+  This works with every `-lm` load mode. Before 2026-12-24, `-lm none`, `mlock` and `dio` turned it off without a warning, so
+  update (`git pull`, then `./install.sh`) if you use one of them.
 - **A tree of guesses instead of a chain.** The drafter's scores give several likely continuations. The model checks 16
   to 32 of them in one pass (often only 8 at long contexts, where each one costs more) and keeps the longest correct path.
 - **Less overhead.** Fused kernels for attention on the q8_0 cache, norms and the drafter, and top-k on the GPU.
@@ -183,20 +186,23 @@ It is built not to, and this is what was tested:
 - A drafted token is accepted or replaced by a rule that gives exactly the model's own distribution. Statistical tests on
   the real code (up to 200,000 trials per setting) found no difference from plain sampling.
 
-`GGML_CUDA_U4_PROMPT_BITS` is the exception and therefore off by default. Average KL divergence from the 16 bit reference on two
-texts (llama.cpp's build.md and speculative.md, and the start of llama-kv-cache.cpp, 10,240 tokens each):
+The same seed does not give the same text as stock llama.cpp, because random numbers are used in a different order.
 
-| | docs | code |
+`GGML_CUDA_U4_PROMPT_BITS` is the exception, so it is off by default. Average KL divergence from a 16 bit reference, 10,240 tokens
+of llama.cpp's documentation and of its C++ code (measured by KarmaKomodo; my own shorter test gave the same order, with
+somewhat higher values for `8,12,12` and `8`):
+
+| | documentation | code |
 |---|---|---|
 | not set | 0.00011 | 0.00025 |
-| `8,12,12` | 0.00040 | 0.00055 |
+| `8,12,12` (recommended) | 0.00040 | 0.00055 |
 | stock llama.cpp, q8_0 cache | 0.00051 | 0.00064 |
 | `8` | 0.00172 | 0.00216 |
 
-Writing keeps 12 bits with one slot. With several slots, a slot that writes while another one reads a prompt shares its batch, so its
-tokens are computed with the setting too during that time.
-
-The same seed does not give the same text as stock llama.cpp, because random numbers are used in a different order.
+The setting is used for every batch of more than 64 tokens. With one slot, only prompts are that large and writing keeps 12 bits. With
+several slots, answers are also calculated this way while another slot reads a prompt, or when many slots write at the same time.
+Parts of the model that a LoRA adapter changes always keep 12 bits, so they do not get faster. The server log says whether the
+setting is on or was ignored because of a wrong value. Tested on the RTX 3090 only.
 
 ## Data in the patch
 
@@ -205,9 +211,12 @@ output layer (averages and six main directions of its hidden state). They contai
 
 ## Limits
 
-- One request at a time gets the full speed. With `-np 2` or more the server falls back to plain drafts.
+- One request at a time gets the full speed. Several requests share the 32 guesses of a step, and each needs a tree of at least 8, so
+  `-np 4` is the most that keeps them within 32. Trees with several slots need a unified cache (`./run.sh -np 3 -kvu`, `CTX` is then
+  shared by all slots); without `-kvu` the server falls back to plain drafts.
 - The fast paths are written for Muse Glimmer 1.5 INT4 with its DFlash2 drafter and a q8_0 cache. Other models and settings
   run on normal llama.cpp code.
+- Only tested with one GPU. `install.sh` builds for the first card that `nvidia-smi` lists.
 - Images and video only got a quick test (one image, one short video, both read correctly). They need Meta's `mmproj` file, which
   the installer does not download: `./run.sh --mmproj mmproj-Muse-Glimmer-1.5-30B-INT4.gguf --no-mmproj-offload`. This reads
   pictures on the CPU, which is slow (20 seconds for one image) but needs no extra VRAM.

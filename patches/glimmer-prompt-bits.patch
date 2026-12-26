@@ -1,6 +1,6 @@
 diff --git a/ggml/src/ggml-cuda/u4-prompt.cuh b/ggml/src/ggml-cuda/u4-prompt.cuh
 new file mode 100644
-index 0000000..7acd5a2
+index 000000000..7acd5a27c
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/u4-prompt.cuh
 @@ -0,0 +1,192 @@
@@ -197,7 +197,7 @@ index 0000000..7acd5a2
 +    }
 +}
 diff --git a/ggml/src/ggml-cuda/u4.cu b/ggml/src/ggml-cuda/u4.cu
-index 7770f43..545f5c0 100644
+index 7770f4369..d8e1ed4a4 100644
 --- a/ggml/src/ggml-cuda/u4.cu
 +++ b/ggml/src/ggml-cuda/u4.cu
 @@ -1,7 +1,10 @@
@@ -211,33 +211,41 @@ index 7770f43..545f5c0 100644
  
  // Accuracy reference: FP32 products with compensated sums, one block per tile of 16 rows and column.
  static __global__ void u4_mul_mat_ref(const char * w, const int tiles, const int nu, const float * x, const int64_t stride, float * dst) {
-@@ -167,8 +170,54 @@ size_t ggml_cuda_u4_act_size(const ggml_cuda_u4_plan & plan) {
+@@ -167,8 +170,56 @@ size_t ggml_cuda_u4_act_size(const ggml_cuda_u4_plan & plan) {
      return (size_t) plan.nu*u4_groups(plan)*(ggml_cuda_u4_planes() == 3 ? sizeof(u4_act<3>) : sizeof(u4_act<4>));
  }
  
-+// GGML_CUDA_U4_PROMPT_BITS: 8 or 12 bit activations for batches of more than 64 columns (prompts), one number for all matrices or
-+// three for up and gate, ffn_down, others. Not set: the same kernels as for small batches.
-+static int u4_prompt_planes(const ggml_cuda_u4_plan & plan, const char * name) {
-+    static const std::array<int, 3> planes = [] {
-+        int bits[3] = { 0, 0, 0 };
++// GGML_CUDA_U4_PROMPT_BITS: 8 bit activations for batches of more than 64 columns (prompts). One number for all matrices or three for
++// up and gate, ffn_down, others: 8, or 12 for no change. Read at the first product, so that a wrong value is reported at the start.
++static bool u4_prompt_8bit(const ggml_cuda_u4_plan & plan, const char * name) {
++    static const std::array<bool, 3> use = [] {
 +        const char * env = getenv("GGML_CUDA_U4_PROMPT_BITS");
-+        if (env && sscanf(env, "%d,%d,%d", &bits[0], &bits[1], &bits[2]) == 1) {
++        if (env == nullptr || *env == '\0' || strcmp(env, "0") == 0) {
++            return std::array<bool, 3>{};
++        }
++        int bits[3] = {}, len1 = 0, len3 = 0;
++        const int n = sscanf(env, "%d%n,%d,%d%n", &bits[0], &len1, &bits[1], &bits[2], &len3);
++        const bool one = n >= 1 && env[len1] == '\0', three = n == 3 && env[len3] == '\0';
++        if (one) {
 +            bits[1] = bits[2] = bits[0];
 +        }
-+        return std::array<int, 3>{ bits[0]/4, bits[1]/4, bits[2]/4 };
++        if (!(one || three) || std::any_of(bits, bits + 3, [](const int b) { return b != 8 && b != 12; })) {
++            GGML_LOG_WARN("GGML_CUDA_U4_PROMPT_BITS=%s is ignored, use 8,12,12 or 8\n", env);
++            return std::array<bool, 3>{};
++        }
++        GGML_LOG_WARN("GGML_CUDA_U4_PROMPT_BITS=%s: prompts are read with less exact activations, the output changes a little\n", env);
++        return std::array<bool, 3>{ bits[0] == 8, bits[1] == 8, bits[2] == 8 };
 +    }();
-+    return planes[plan.swiglu ? 0 : strstr(name, "ffn_down") ? 1 : 2];
++    return plan.ncol > 64 && use[plan.swiglu ? 0 : strstr(name, "ffn_down") ? 1 : 2];
 +}
 +
-+template <int P, bool swiglu>
++// Only faster than u4_mul_mat with 2 planes (8 bits)
++template <bool swiglu>
 +static void u4_run_prompt(ggml_backend_cuda_context & ctx, const ggml_cuda_u4_plan & plan) {
-+    constexpr int nt = 2, N = 8, NW = 8, D = 2;
++    constexpr int P = 2, nt = 2, N = 8, NW = 8, D = 2;
 +    constexpr int nbytes_shared = D*N*(128*P/2 + 4)*16;
-+    static const auto fn = [] {
-+        const auto f = u4_mul_mat_wide<P, nt, N, NW, swiglu, D>;
-+        CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared));
-+        return f;
-+    }();
++    static_assert(nbytes_shared <= 48*1024, "more needs cudaFuncSetAttribute on every device");
++    const auto fn = u4_mul_mat_wide<P, nt, N, NW, swiglu, D>;
 +    const int nsets = (plan.ncol + 8*N - 1)/(8*N);
 +    const int tiles = (swiglu ? nt/2 : nt)*NW;
 +    int blocks = 0;
@@ -255,19 +263,13 @@ index 7770f43..545f5c0 100644
  // The activations are quantized before dst is written, so dst can overlap src1.
 -static void u4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_u4_plan & plan, const ggml_cuda_u4_source * source = nullptr) {
 +static void u4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_u4_plan & plan, const ggml_cuda_u4_source * source = nullptr, const char * name = "") {
-+    if (plan.ncol > 64 && !source && !plan.lora_a && !plan.mats.n_units) {
-+        const int planes = u4_prompt_planes(plan, name);
-+        if (planes == 2) {
-+            return plan.swiglu ? u4_run_prompt<2, true>(ctx, plan) : u4_run_prompt<2, false>(ctx, plan);
-+        }
-+        if (planes == 3 && !plan.swiglu) { // slower than u4_mul_mat for swiglu
-+            return u4_run_prompt<3, false>(ctx, plan);
-+        }
++    if (!source && !plan.lora_a && !plan.mats.n_units && u4_prompt_8bit(plan, name)) {
++        return plan.swiglu ? u4_run_prompt<true>(ctx, plan) : u4_run_prompt<false>(ctx, plan);
 +    }
      ggml_cuda_pool_alloc<char> act(ctx.pool(), ggml_cuda_u4_act_size(plan));
      if (source) {
          (*source)(act.get(), plan.nu, plan.ncg, u4_groups(plan));
-@@ -204,7 +253,7 @@ void ggml_cuda_u4_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst, co
+@@ -204,7 +255,7 @@ void ggml_cuda_u4_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst, co
      ggml_cuda_u4_plan plan;
      u4_add(plan.mats, dst, dst);
      u4_set_x(plan, dst->src[1]);
@@ -276,7 +278,7 @@ index 7770f43..545f5c0 100644
  }
  
  void ggml_cuda_u4_mul_vec(cudaStream_t stream, const ggml_tensor * w, const float * x, float * y) {
-@@ -334,7 +383,7 @@ int ggml_cuda_u4_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * c
+@@ -334,7 +385,7 @@ int ggml_cuda_u4_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * c
      if (!ggml_cuda_u4_make_plan(cgraph, i, plan) || plan.last == i || (source && plan.lora_a)) {
          return 0;
      }
