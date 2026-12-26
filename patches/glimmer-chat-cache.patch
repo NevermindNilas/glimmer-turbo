@@ -1,5 +1,5 @@
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 888ab07..3f750ac 100644
+index 888ab0775..e79521887 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -1830,6 +1830,19 @@ private:
@@ -22,7 +22,58 @@ index 888ab07..3f750ac 100644
          if (params_base.n_ctx_checkpoints > 0) {
              SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
                      params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
-@@ -2296,6 +2309,14 @@ private:
+@@ -2142,6 +2155,39 @@ private:
+         }
+     }
+ 
++    // the slot goes over to another chat, whose old state is in the prompt cache now: keep only what the task can use.
++    // otherwise the other cells stay until the task has its turn, and the old chat can find no room to come back
++    void trim_to_task(server_slot & slot, const server_task & task) {
++        const int32_t n_common = (int32_t) slot.prompt.tokens.get_common_prefix(task.tokens);
++        if (n_common == slot.prompt.n_tokens()) {
++            return;
++        }
++
++        // same choice as when the task starts, see SLOT_STATE_STARTED in update_slots()
++        const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
++        const auto reuse   = slot.prompt.get_reuse(n_common, n_common < task.n_tokens(), n_swa_reuse, pos_min);
++
++        if (reuse.n_past == 0 || (reuse.ckpt && (
++                !reuse.ckpt->load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
++                !reuse.ckpt->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)))) {
++            slot.prompt_clear();
++            return;
++        }
++
++        int32_t n_keep = n_common;
++        if (reuse.ckpt) {
++            common_speculative_set_state(spec.get(), slot.id, reuse.ckpt->data_spec);
++            // not reuse.n_past, which is 1 token less: the task would drop the checkpoint then
++            n_keep = (int32_t) std::min<int64_t>(n_common, reuse.ckpt->n_tokens);
++        }
++
++        SLT_TRC(slot, "freeing the cells of the old chat, n_tokens = %d -> %d\n", slot.prompt.n_tokens(), n_keep);
++
++        slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(n_keep), -1);
++        slot.prompt.tokens.keep_first(n_keep);
++        slot.prompt.checkpoints.remove_if([&](const auto & ckpt) { return ckpt->n_tokens > n_keep; });
++    }
++
+     // call only when the task is sure to launch on the slot
+     void update_prompt_cache(server_slot & slot, const server_task & task) {
+         SRV_TRC("%s", "updating prompt cache\n");
+@@ -2168,6 +2214,10 @@ private:
+             }
+         }
+ 
++        if (slot_sched.keep_shared && params_base.kv_unified) {
++            trim_to_task(slot, task);
++        }
++
+         prompt_cache->update();
+ 
+         SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+@@ -2296,6 +2346,14 @@ private:
                  break;
              }
          }
@@ -37,7 +88,7 @@ index 888ab07..3f750ac 100644
  
          if (!task.tokens.validate(ctx_tgt)) {
              send_error(task, "Prompt contains invalid tokens", ERROR_TYPE_INVALID_REQUEST);
-@@ -3037,12 +3058,17 @@ private:
+@@ -3037,12 +3095,17 @@ private:
  
          while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
              // make room for the new checkpoint, if needed
@@ -58,7 +109,7 @@ index 888ab07..3f750ac 100644
  
          // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
 diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
-index 4c5b980..5580163 100644
+index 4c5b980d8..2d3e245f2 100644
 --- a/tools/server/server-slot-sched.cpp
 +++ b/tools/server/server-slot-sched.cpp
 @@ -641,6 +641,15 @@ std::string server_prompt_cache_disk_compat(const common_params & params, uint64
@@ -87,7 +138,7 @@ index 4c5b980..5580163 100644
  
      f_keep_best = is_empty ? -1.0f : float(lcp) / prompt.tokens.size();
      float f_sim_best = float(lcp) / tokens_new.size();
-@@ -777,14 +787,15 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
+@@ -777,14 +787,16 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
              continue;
          }
  
@@ -100,12 +151,13 @@ index 4c5b980..5580163 100644
          SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
  
 -        if (is_better_match(lcp_cur, f_keep_cur, lcp, f_keep_best)) {
-+        // keep_shared: a restore takes about as long as reading 128 tokens
-+        if (keep_shared ? lcp_cur > lcp + 128 : is_better_match(lcp_cur, f_keep_cur, lcp, f_keep_best)) {
++        // keep_shared: a restore takes about as long as reading 128 tokens, and one more for each 4 MiB of a long chat
++        const int n_restore = 128 + (int) (it->data.size() >> 22);
++        if (keep_shared ? lcp_cur > lcp + n_restore : is_better_match(lcp_cur, f_keep_cur, lcp, f_keep_best)) {
              f_keep_best = f_keep_cur;
              f_sim_best  = f_sim_cur;
              lcp         = lcp_cur;
-@@ -814,15 +825,19 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+@@ -814,15 +826,19 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
      int lcp_best = 0;
      float f_keep_best = -1.0f;
      auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, f_keep_best);
@@ -126,7 +178,7 @@ index 4c5b980..5580163 100644
          }
      }
  
-@@ -872,9 +887,18 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+@@ -872,9 +888,18 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
              SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
          }
  
@@ -148,7 +200,7 @@ index 4c5b980..5580163 100644
  
          SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
      }
-@@ -1036,7 +1060,10 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+@@ -1036,7 +1061,10 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
              }
  
              // if we are about to lose a large portion of the existing context - save it in the prompt cache
@@ -161,7 +213,7 @@ index 4c5b980..5580163 100644
              }
          }
 diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
-index 3b905ac..4b9b363 100644
+index 3b905ac67..4b9b363b9 100644
 --- a/tools/server/server-slot-sched.h
 +++ b/tools/server/server-slot-sched.h
 @@ -35,12 +35,15 @@ struct server_prompt {
