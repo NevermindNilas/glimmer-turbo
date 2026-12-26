@@ -1,0 +1,185 @@
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 1efe7e7..e4f38a7 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1398,7 +1398,10 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
+ }
+ 
+ bool llama_kv_cache::use_tree_mask(const llama_ubatch & ubatch) const {
+-    return (ggml_loopopt() & 128) && ubatch.tree_parent && ubatch.n_tokens <= 64 && !ubatch.is_pos_2d() && n_stream == 1 &&
++    // Single-sequence tree mask guard (ported from ApatheticMioz/glimmer-turbo-win, MIT license).
++    return (ggml_loopopt() & 128) && ubatch.tree_parent && ubatch.n_tokens > 0 && ubatch.n_tokens <= 64 && !ubatch.is_pos_2d() && n_stream == 1 &&
++        ubatch.n_seqs_unq == 1 && ubatch.seq_id_unq && ubatch.seq_id && ubatch.n_seq_id &&
++        ubatch.seq_id[0] && ubatch.n_seq_id[0] == 1 && ubatch.seq_id[0][0] == ubatch.seq_id_unq[0] &&
+         !hparams.use_alibi && (swa_type == LLAMA_SWA_TYPE_NONE || swa_type == LLAMA_SWA_TYPE_STANDARD);
+ }
+ 
+@@ -2023,6 +2026,29 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T *
+     }
+ }
+ 
++// A tree mask needs a single-sequence ubatch, root at token 0, parent[i] in [0, i) and pos[0] minimal.
++// Ported from ApatheticMioz/glimmer-turbo-win (MIT license).
++static bool tree_mask_layout_valid(const llama_ubatch * ubatch) {
++    if (!ubatch || !ubatch->tree_parent || !ubatch->pos || ubatch->n_tokens == 0 || ubatch->n_tokens > 64 ||
++        ubatch->n_seqs_unq != 1 || !ubatch->seq_id_unq || !ubatch->n_seq_id || !ubatch->seq_id ||
++        !ubatch->seq_id[0] || ubatch->n_seq_id[0] != 1 || ubatch->seq_id[0][0] != ubatch->seq_id_unq[0]) {
++        return false;
++    }
++    const int32_t * parent = ubatch->tree_parent;
++    if (parent[0] != -1) {
++        return false;
++    }
++    for (uint32_t i = 1; i < ubatch->n_tokens; ++i) {
++        if (parent[i] < 0 || parent[i] >= (int32_t) i) {
++            return false;
++        }
++        if (ubatch->pos[i] < ubatch->pos[0]) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ // hide the entries of other branches: the positions alone let an entry see the siblings of its ancestors and its own siblings
+ template<typename T>
+ static void set_input_attn_mask_tree(const args_set_input_attn_mask & args, const std::vector<std::pair<int32_t, uint32_t>> & last_cells, T * data) {
+@@ -2032,6 +2058,8 @@ static void set_input_attn_mask_tree(const args_set_input_attn_mask & args, cons
+ 
+     GGML_ASSERT(args.n_stream == 1 && (int64_t) last_cells.size() == n_tokens);
+ 
++    const bool layout_ok = tree_mask_layout_valid(args.ubatch);
++
+     std::vector<int64_t> cols(n_tokens, -1);
+     for (int64_t k = 0; k < n_tokens; ++k) {
+         if (args.rows) {
+@@ -2048,8 +2076,10 @@ static void set_input_attn_mask_tree(const args_set_input_attn_mask & args, cons
+ 
+     std::vector<uint8_t> anc(n_tokens*n_tokens, 0);
+     for (int64_t i = 0; i < n_tokens; ++i) {
+-        if (parent[i] >= 0) {
+-            std::copy_n(anc.begin() + parent[i]*n_tokens, n_tokens, anc.begin() + i*n_tokens);
++        const int32_t p = layout_ok ? parent[i] : -1;
++        if (p >= 0) {
++            GGML_ASSERT(p < i);
++            std::copy_n(anc.begin() + p*n_tokens, n_tokens, anc.begin() + i*n_tokens);
+         }
+         anc[i*n_tokens + i] = 1;
+ 
+@@ -2110,14 +2140,27 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
+             GGML_ASSERT(causal_attn && "draft trees need causal attention");
+             GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.tree->buffer) && last_cells.size() == ubatch->n_tokens);
+ 
++            const bool layout_ok = tree_mask_layout_valid(ubatch);
++
+             int32_t * data = (int32_t *) attn_mask.tree->data;
+-            v_cells[0].get_seq_pos(ubatch->seq_id[0][0], data, attn_mask.n_kv);
++            if (layout_ok) {
++                v_cells[0].get_seq_pos(ubatch->seq_id[0][0], data, attn_mask.n_kv);
++            } else {
++                // invalid multi-seq or non-root-first tree: keep the mask empty instead of crashing
++                for (int64_t c = 0; c < attn_mask.n_kv; ++c) {
++                    data[c] = -1;
++                }
++            }
+ 
+             uint64_t anc[64];
+             for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+-                const int32_t p = ubatch->tree_parent[i];
+-                GGML_ASSERT(ubatch->pos[i] >= ubatch->pos[0]);
+-                anc[i] = (p >= 0 ? anc[p] : 0) | 1ull << i;
++                const int32_t p = layout_ok ? ubatch->tree_parent[i] : -1;
++                if (p >= 0) {
++                    GGML_ASSERT(p < (int32_t) i);
++                    anc[i] = anc[p] | 1ull << i;
++                } else {
++                    anc[i] = 1ull << i;
++                }
+ 
+                 int32_t * t = data + attn_mask.n_kv + 4*i;
+                 t[0] = ubatch->pos[i];
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 3f750ac..364b57e 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -617,6 +617,12 @@ struct server_slot {
+             return false;
+         }
+ 
++        // Dynamic tree gate exclusivity (ported from ApatheticMioz/glimmer-turbo-win, MIT license):
++        // a draft tree ubatch must contain only a single sequence so tree masking and cell commit stay isolated.
++        if (!spec_tree.empty() || !other_slot.spec_tree.empty()) {
++            return false;
++        }
++
+         return task->type == other_slot.task->type
+             && inp_embd.size() == other_slot.inp_embd.size()
+             && are_lora_equal(lora, other_slot.lora);
+@@ -4216,7 +4222,7 @@ private:
+         std::vector<server_slot *> generating;
+         std::vector<server_slot *> drafting;
+ 
+-        // determine which slots are generating and drafting
++        // pass 1: collect batch-compatible generating slots before deciding drafting/tree
+         iterate(slots, [&](server_slot & slot) {
+             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+                 return;
+@@ -4234,8 +4240,11 @@ private:
+             }
+ 
+             generating.push_back(&slot);
++        });
+ 
+-            if (spec) {
++        // pass 2: decide drafting and dynamic tree gate now that the active generating set is known
++        if (spec) {
++            iterate(generating, [&](server_slot & slot) {
+                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
+ 
+                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+@@ -4270,12 +4279,32 @@ private:
+ 
+                         const bool spec_reject = slot.use_spec_rejection();
+ 
+-                        // a tree has one batch entry per node and is committed by cell, which needs a KV cache for itself
++                        // Dynamic solo tree gate (ported from ApatheticMioz/glimmer-turbo-win, MIT license).
++                        // A tree has one batch entry per node and is committed by cell, which requires
++                        // n_stream == 1 (kv_unified or n_parallel == 1) and a single active sequence.
++                        // When GLIMMER_TREE_AUTO_SOLO is unset or non-zero (default), solo means this is the
++                        // only generating slot and every other slot is SLOT_STATE_IDLE; =0 restores slots.size() == 1.
++                        static const bool tree_auto_solo = [] {
++                            const char * e = getenv("GLIMMER_TREE_AUTO_SOLO");
++                            return e == nullptr || !e[0] || atoi(e) != 0;
++                        }();
++                        const bool tree_other_active = std::any_of(slots.begin(), slots.end(), [&slot](const server_slot & other) {
++                            return &other != &slot && other.state != SLOT_STATE_IDLE;
++                        });
++                        const bool tree_solo_ok = tree_auto_solo
++                            ? (generating.size() == 1 && !tree_other_active && (params_base.kv_unified || params_base.n_parallel == 1))
++                            : (slots.size() == 1);
++
+                         const int32_t n_tree = common_draft_tree_n();
+-                        const bool use_tree = n_tree > 0 && slots.size() == 1 && slot.n_ctx - slot.prompt.n_tokens() > n_tree &&
++                        const bool use_tree = n_tree > 0 && tree_solo_ok && slot.n_ctx - slot.prompt.n_tokens() > n_tree &&
+                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
+                             common_speculative_get_synth_probs(spec.get()).empty();
+ 
++                        if (n_tree > 0 && slots.size() > 1) {
++                            SLT_DBG(slot, "dynamic tree gate: use_tree = %d (auto_solo = %d, generating = %zu, other_active = %d, kv_unified = %d)\n",
++                                    use_tree ? 1 : 0, tree_auto_solo ? 1 : 0, generating.size(), tree_other_active ? 1 : 0, params_base.kv_unified ? 1 : 0);
++                        }
++
+                         const auto & ent = slot.spec_entropy;
+                         const size_t n_ent = std::min<size_t>(ent.size(), 8);
+ 
+@@ -4296,8 +4325,8 @@ private:
+                         drafting.push_back(&slot);
+                     }
+                 }
+-            }
+-        });
++            });
++        }
+ 
+         // generate the actual drafts (if any)
+         if (!drafting.empty()) {
