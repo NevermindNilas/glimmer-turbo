@@ -135,6 +135,7 @@ Already have the two model files? `MODELS=/path/to/folder ./install.sh`, and the
 | `MODELS` | `./models` | folder of the model files |
 | `GLIMMER_ATTN_W8` | 0 | 1 uses a different attention schedule (by ApatheticMioz), same output. It does nothing below about 7,000 tokens of context. Measured 1 to 4 % faster on two other RTX 3090s and 2 to 6 % slower on mine, so try both |
 | `GLIMMER_MASK_FREE` | 1 | compares token positions on the GPU instead of storing a large attention mask (by ApatheticMioz), same output. Saves about 700 MB of VRAM at 524288 context, less at smaller sizes. 0 turns it off |
+| `GLIMMER_SHARED_VISION` | 0 | 1 lets the image projector reuse the decoder compute buffers and reduces peak memory for [large images](#images-on-a-single-gpu) |
 | `GLIMMER_CHAT_CACHE` | 1 | for several chats with a long shared system prompt: keeps them in the prompt cache so that switching between them reads less again. 0 uses llama.cpp's cache rules |
 | `SPEC_TREE_TOTAL` | 32 | with several slots: how many guesses all draft trees of one step may have together. Above 32 the kernels read the weights twice |
 | `GGML_CUDA_U4_PROMPT_BITS` | not set | `8,12,12` reads prompts about 15 % faster by rounding part of the calculation to 8 instead of 12 bits (by KarmaKomodo). `8` rounds all of it: about 30 % faster, but clearly less accurate. **Both change the output a little**, see [below](#does-it-change-the-output) |
@@ -148,6 +149,26 @@ helps on the same day, because the system prompt holds the date.
 
 Anything else goes to llama-server, for example `./run.sh --lora adapter.gguf --host 0.0.0.0`. There is no password by
 default, so add `--api-key` before opening it to a network.
+
+### Images on a single GPU
+
+The image projector and decoder normally reserve separate compute buffers. With `GLIMMER_SHARED_VISION=1`,
+the server waits for the target and draft before encoding an image, then reuses their buffers.
+The KV cache stays separate. The image still counts against the request's context.
+
+```bash
+GLIMMER_SHARED_VISION=1 ./run.sh --mmproj mmproj-Muse-Glimmer-1.5-30B-INT4.gguf --image-max-tokens 4096
+```
+
+For 12,289 to 16,384 input patches, the vision feed-forward layers run in blocks of 4,096 patches.
+The final block can overlap the previous one to keep the same matrix dimensions. Only new positions
+are kept. This leaves the attention layers and the image grid intact. On one RTX 3090 the 4,096-token
+vision workspace fell from 1,433.81 to 1,065.81 MiB before accounting for buffer sharing.
+Reading a high-resolution image still takes longer than reading a smaller one.
+
+Use the Muse Glimmer 1.5 image projector on the same GPU as the target. Leave the switch off for CPU projection,
+tensor split or concurrent encoders. The server rejects incompatible schedulers when sharing is requested.
+[Check the graph size change](bench/vision-memory.cpp) without running the server.
 
 ### Run the benchmark
 
@@ -217,9 +238,8 @@ output layer (averages and six main directions of its hidden state). They contai
 - The fast paths are written for Muse Glimmer 1.5 INT4 with its DFlash2 drafter and a q8_0 cache. Other models and settings
   run on normal llama.cpp code.
 - Only tested with one GPU. `install.sh` builds for the first card that `nvidia-smi` lists.
-- Images and video only got a quick test (one image, one short video, both read correctly). They need Meta's `mmproj` file, which
-  the installer does not download: `./run.sh --mmproj mmproj-Muse-Glimmer-1.5-30B-INT4.gguf --no-mmproj-offload`. This reads
-  pictures on the CPU, which is slow (20 seconds for one image) but needs no extra VRAM.
+- Images and video need Meta's `mmproj` file. The installer does not download it. To keep the projector on the CPU, use
+  `./run.sh --mmproj mmproj-Muse-Glimmer-1.5-30B-INT4.gguf --no-mmproj-offload`. Only still images were tested with shared buffers.
 - The longest context tested on the real server was about 146,000 tokens.
 - 300 tokens per second is reached on some answers, not on average. Reading the weights once takes about 15 ms per step, so
   more needs a drafter that guesses better.
