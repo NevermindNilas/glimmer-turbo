@@ -1,0 +1,298 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 16e88ea..dd3a6ab 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -5778,6 +5778,13 @@ bool llama_get_compute_shareable(const struct llama_context * ctx) {
+     return ctx->sched_shareable();
+ }
+
++ggml_backend_sched_t llama_get_shareable_sched(const struct llama_context * ctx) {
++    if (!ctx->sched_shareable() || ctx->get_model().split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
++        return nullptr;
++    }
++    return ctx->get_sched();
++}
++
+ llama_context * llama_get_ctx_other(struct llama_context * ctx) {
+     return ctx->get_cparams().ctx_other;
+ }
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+index 2cb718d..0d5aff4 100644
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -148,6 +148,9 @@ LLAMA_API size_t llama_get_moe_cache_borrow_size(const struct llama_context * ct
+ // e.g. a draft context and its target, false if the MoE cache keeps experts in them
+ LLAMA_API bool llama_get_compute_shareable(const struct llama_context * ctx);
+
++// For a child that runs between decode calls. The target must outlive the child.
++LLAMA_API ggml_backend_sched_t llama_get_shareable_sched(const struct llama_context * ctx);
++
+ // the MoE cache layers that a device keeps in its compute buffer while only small ubatches run
+ // Useful for testing purposes.
+ struct llama_test_moe_cache_borrow_info {
+diff --git a/tools/mtmd/mtmd-graph.cpp b/tools/mtmd/mtmd-graph.cpp
+index e85af9a..a35c205 100644
+--- a/tools/mtmd/mtmd-graph.cpp
++++ b/tools/mtmd/mtmd-graph.cpp
+@@ -1,4 +1,5 @@
+ #include "mtmd-graph.h"
++#include "mtmd.h"
+ #include "models/models.h"
+
+ #include "ggml.h"
+@@ -132,6 +133,9 @@ ggml_tensor * mtmd_graph::build_vit(
+         cb(inpL, "pre_ln", -1);
+     }
+
++    constexpr int64_t step = 4096;
++    const bool chunk_ffn = model.proj_type == PROJECTOR_TYPE_MUSE_GLIMMER_1_5 && mtmd::glimmer_shared_vision();
++
+     // loop over layers
+     for (int il = 0; il < n_layer; il++) {
+         auto & layer = model.layers[il];
+@@ -283,14 +287,34 @@ ggml_tensor * mtmd_graph::build_vit(
+         cur = build_norm(cur, layer.ln_2_w, layer.ln_2_b, norm_t, eps, il);
+         cb(cur, "ffn_inp_normed", il);
+
+-        // ffn
+-        cur = layer.ff_gate_exps_w
+-            ? build_moe_ffn(cur, layer, ffn_t, il)
+-            : build_ffn(cur,
+-                layer.ff_up_w, layer.ff_up_b,
+-                layer.ff_gate_w, layer.ff_gate_b,
+-                layer.ff_down_w, layer.ff_down_b,
+-                ffn_t, il);
++        // Only the FFN is independent across positions. Keep the full attention graph.
++        if (chunk_ffn && !layer.ff_gate_exps_w && ggml_is_matrix(cur) && ggml_is_contiguous(cur) &&
++                cur->ne[1] > 3 * step && cur->ne[1] <= 4 * step) {
++            ggml_tensor * out = nullptr;
++            for (int64_t start = 0; start < cur->ne[1]; start += step) {
++                // A short final matmul can change MMQ rounding. Overlap the last block and drop duplicate columns.
++                const int64_t off = std::min(start, cur->ne[1] - step);
++                auto * block = ggml_view_2d(ctx0, cur, cur->ne[0], step, cur->nb[1], off * cur->nb[1]);
++                auto * part = build_ffn(block,
++                        layer.ff_up_w, layer.ff_up_b, layer.ff_gate_w, layer.ff_gate_b,
++                        layer.ff_down_w, layer.ff_down_b, ffn_t, il);
++                if (start > off) {
++                    part = ggml_view_2d(ctx0, part, part->ne[0], cur->ne[1] - start,
++                            part->nb[1], (start - off) * part->nb[1]);
++                }
++                out = out ? ggml_concat(ctx0, out, part, 1) : part;
++                ggml_build_forward_order(gf, out);
++            }
++            cur = out;
++        } else {
++            cur = layer.ff_gate_exps_w
++                ? build_moe_ffn(cur, layer, ffn_t, il)
++                : build_ffn(cur,
++                    layer.ff_up_w, layer.ff_up_b,
++                    layer.ff_gate_w, layer.ff_gate_b,
++                    layer.ff_down_w, layer.ff_down_b,
++                    ffn_t, il);
++        }
+
+         cb(cur, "ffn_out", il);
+
+diff --git a/tools/mtmd/mtmd-subcontext.cpp b/tools/mtmd/mtmd-subcontext.cpp
+index f85d6a1..596d16c 100644
+--- a/tools/mtmd/mtmd-subcontext.cpp
++++ b/tools/mtmd/mtmd-subcontext.cpp
+@@ -68,7 +68,23 @@ ggml_backend_dev_t mtmd_select_device(bool use_gpu, ggml_backend_dev_t device) {
+ }
+
+ mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
+-                             ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data) {
++                             ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data, ggml_backend_sched_t parent) {
++    // Check before allocating the backends. sched_new_child asserts on a mismatch.
++    if (parent) {
++        if (!device || ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_GPU ||
++                ggml_backend_sched_get_n_backends(parent) != 2) {
++            throw std::runtime_error("shared vision requires one GPU and the CPU");
++        }
++        const ggml_backend_dev_t devices[] = { device, ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) };
++        for (int i = 0; i < 2; ++i) {
++            auto * other = ggml_backend_sched_get_backend(parent, i);
++            auto * type  = ggml_backend_sched_get_buffer_type(parent, other);
++            if (ggml_backend_get_device(other) != devices[i] || !ggml_backend_supports_buft(other, type)) {
++                throw std::runtime_error("incompatible backend for shared vision");
++            }
++        }
++    }
++
+     threadpool = mtmd_threadpool_init(n_threads);
+
+     backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+@@ -103,7 +119,16 @@ mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_n
+     ptrs.push_back(backend_cpu);
+     bufts.push_back(ggml_backend_get_default_buffer_type(backend_cpu));
+
+-    sched.reset(ggml_backend_sched_new(ptrs.data(), bufts.data(), ptrs.size(), max_nodes, false, true));
++    if (parent) {
++        // The child needs the exact same buffer types, including CUDA_Host for the CPU.
++        for (int i = 0; i < 2; ++i) {
++            bufts[i] = ggml_backend_sched_get_buffer_type(parent, ggml_backend_sched_get_backend(parent, i));
++        }
++        sched.reset(ggml_backend_sched_new_child(parent, ptrs.data(), bufts.data(), ptrs.size(), max_nodes, false, true));
++        LOG_INF("%s: Muse vision shares the decoder compute buffers\n", __func__);
++    } else {
++        sched.reset(ggml_backend_sched_new(ptrs.data(), bufts.data(), ptrs.size(), max_nodes, false, true));
++    }
+     ggml_backend_sched_set_realloc_callback(sched.get(), [](ggml_backend_sched_t, ggml_cgraph *, bool backend_ids_changed, bool graph_size_changed, void * user_data) {
+         if (!backend_ids_changed && !graph_size_changed) {
+             static_cast<mtmd_backends *>(user_data)->n_reallocs_unexpected++;
+diff --git a/tools/mtmd/mtmd-subcontext.h b/tools/mtmd/mtmd-subcontext.h
+index a31b538..c9a0891 100644
+--- a/tools/mtmd/mtmd-subcontext.h
++++ b/tools/mtmd/mtmd-subcontext.h
+@@ -61,7 +61,7 @@ struct mtmd_backends {
+
+     // device nullptr means CPU
+     mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
+-                  ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data);
++                  ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data, ggml_backend_sched_t parent = nullptr);
+     ~mtmd_backends();
+
+     std::map<ggml_backend_dev_t, size_t> get_mem_compute() const;
+diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
+index 8619280..362b547 100644
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -897,7 +897,7 @@ struct mtmd_context {
+     mtmd_context(const char * mmproj_fname,
+                    const llama_model * text_model,
+                    const mtmd_context_params & ctx_params,
+-                   bool no_alloc = false) :
++                   bool no_alloc = false, ggml_backend_sched_t parent = nullptr) :
+         print_timings   (ctx_params.print_timings),
+         n_threads       (ctx_params.n_threads),
+         media_marker    (ctx_params.media_marker),
+@@ -946,6 +946,9 @@ struct mtmd_context {
+             ? ggml_backend_dev_buffer_type(device)
+             : ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+         models = mtmd_model_load(mmproj_fname, model_params, buft);
++        if (parent && (!models.v || models.v->proj_type != PROJECTOR_TYPE_MUSE_GLIMMER_1_5 || models.a || models.gen_a)) {
++            throw std::runtime_error("shared vision requires a Muse Glimmer 1.5 image projector");
++        }
+
+         // soprano and pocket-tts without voice cloning have no encoder
+         if (!models.v && !models.a && !models.gen_a) {
+@@ -961,7 +964,7 @@ struct mtmd_context {
+
+         // no_alloc only measures memory, nothing is computed
+         backends = std::make_unique<mtmd_backends>(device, no_alloc ? 1 : ctx_params.n_threads, max_nodes,
+-                                                   ctx_params.cb_eval, ctx_params.cb_eval_user_data);
++                                                   ctx_params.cb_eval, ctx_params.cb_eval_user_data, parent);
+
+         // like llama_context::sched_reserve(), each warmup reserves its graph on the shared scheduler
+         mtmd_subctx_params sctx_params {
+@@ -1676,8 +1679,15 @@ private:
+ mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
+         const struct llama_model * text_model,
+         const struct mtmd_context_params ctx_params) {
++    return mtmd_init_from_file_shared(mmproj_fname, text_model, ctx_params, nullptr);
++}
++
++mtmd_context * mtmd_init_from_file_shared(const char * mmproj_fname,
++        const struct llama_model * text_model,
++        const struct mtmd_context_params ctx_params,
++        ggml_backend_sched_t parent) {
+     try {
+-        return new mtmd_context(mmproj_fname, text_model, ctx_params);
++        return new mtmd_context(mmproj_fname, text_model, ctx_params, false, parent);
+     } catch (const std::exception & e) {
+         LOG_ERR("%s: error: %s\n", __func__, e.what());
+         return nullptr;
+diff --git a/tools/mtmd/mtmd.h b/tools/mtmd/mtmd.h
+index f6c72fe..3568c15 100644
+--- a/tools/mtmd/mtmd.h
++++ b/tools/mtmd/mtmd.h
+@@ -9,6 +9,7 @@
+ #include <stdbool.h>
+
+ #ifdef __cplusplus
++#include <cstdlib>
+ #include <map>
+ #include <string>
+ #include <vector>
+@@ -146,6 +147,12 @@ MTMD_API mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
+                                             const struct llama_model * text_model,
+                                             const struct mtmd_context_params ctx_params);
+
++// The caller must serialize computation and keep the parent alive until mtmd_free().
++MTMD_API mtmd_context * mtmd_init_from_file_shared(const char * mmproj_fname,
++                                                   const struct llama_model * text_model,
++                                                   const struct mtmd_context_params ctx_params,
++                                                   ggml_backend_sched_t parent);
++
+ MTMD_API void mtmd_free(mtmd_context * ctx);
+
+ // whether we need to set non-causal mask before llama_decode
+@@ -646,6 +653,11 @@ MTMD_API struct mtmd_memory_usage mtmd_get_memory_usage(
+
+ namespace mtmd {
+
++inline bool glimmer_shared_vision() {
++    const char * env = std::getenv("GLIMMER_SHARED_VISION");
++    return env && env[0] == '1' && env[1] == '\0';
++}
++
+ struct mtmd_context_deleter {
+     void operator()(mtmd_context * val) { mtmd_free(val); }
+ };
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 5f28b1c..3cf86d2 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1016,6 +1016,14 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
+     // TODO @ngxson : move this log line to debug when it become more stable
+     SLT_TRC(slot, "encoding mtmd batch from idx = %zu, n_chunks = %d\n", idx, n_added);
+
++    // Only the server inference worker runs encode/decode. Drain both asynchronous
++    // decoders before borrowing their scratch. The mtmd graph compute is synchronous.
++    if (mtmd::glimmer_shared_vision()) {
++        llama_synchronize(slot.ctx_tgt);
++        if (slot.ctx_dft) {
++            llama_synchronize(slot.ctx_dft);
++        }
++    }
+     res = mtmd_batch_encode(mbatch.get());
+     if (res != 0) {
+         SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
+@@ -1294,13 +1302,12 @@ private:
+         ctx_dft   = nullptr;
+         model_dft = nullptr;
+
+-        llama_init.reset();
++        mtmd_free(mctx);
++        mctx = nullptr;
+
++        llama_init.reset();
+         ctx_tgt = nullptr;
+         model_tgt = nullptr;
+-
+-        mtmd_free(mctx);
+-        mctx = nullptr;
+     }
+
+     void handle_sleeping_state(bool new_state) {
+@@ -1550,7 +1557,19 @@ private:
+                 }
+             }
+
+-            mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
++            ggml_backend_sched_t parent = nullptr;
++            if (mtmd::glimmer_shared_vision()) {
++                parent = llama_get_shareable_sched(ctx_tgt);
++                if (!parent || !mparams.use_gpu) {
++                    SRV_ERR("%s", "GLIMMER_SHARED_VISION requires GPU projection and a shareable target scheduler\n");
++                    return false;
++                }
++                llama_synchronize(ctx_tgt);
++                if (ctx_dft) {
++                    llama_synchronize(ctx_dft);
++                }
++            }
++            mctx = mtmd_init_from_file_shared(mmproj_path.c_str(), model_tgt, mparams, parent);
+             if (mctx == nullptr) {
+                 SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
+                 return false;
