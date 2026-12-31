@@ -133,6 +133,7 @@ Already have the two model files? `MODELS=/path/to/folder ./install.sh`, and the
 | `PORT` | 8080 | |
 | `TREE` | 1 | 0 uses a plain chain of drafts instead of a tree |
 | `MODELS` | `./models` | folder of the model files |
+| `MMPROJ` | not set | path of Meta's `mmproj` file, for images and video. Add `--no-mmproj-offload` to read them on the CPU: slow, but no extra VRAM |
 | `GLIMMER_ATTN_W8` | 0 | 1 uses a different attention schedule (by ApatheticMioz), same output. It does nothing below about 7,000 tokens of context. Measured 1 to 4 % faster on two other RTX 3090s and 2 to 6 % slower on mine, so try both |
 | `GLIMMER_MASK_FREE` | 1 | compares token positions on the GPU instead of storing a large attention mask (by ApatheticMioz), same output. Saves about 700 MB of VRAM at 524288 context, less at smaller sizes. 0 turns it off |
 | `GLIMMER_CHAT_CACHE` | 1 | for several chats with a long shared system prompt: keeps them in the prompt cache so that switching between them reads less again. 0 uses llama.cpp's cache rules |
@@ -218,7 +219,7 @@ output layer (averages and six main directions of its hidden state). They contai
   run on normal llama.cpp code.
 - Only tested with one GPU. `install.sh` builds for the first card that `nvidia-smi` lists.
 - Images and video only got a quick test (one image, one short video, both read correctly). They need Meta's `mmproj` file, which
-  the installer does not download: `./run.sh --mmproj mmproj-Muse-Glimmer-1.5-30B-INT4.gguf --no-mmproj-offload`. This reads
+  the installer does not download: `MMPROJ=mmproj-Muse-Glimmer-1.5-30B-INT4.gguf ./run.sh --no-mmproj-offload`. This reads
   pictures on the CPU, which is slow (20 seconds for one image) but needs no extra VRAM.
 - The longest context tested on the real server was about 146,000 tokens.
 - 300 tokens per second is reached on some answers, not on average. Reading the weights once takes about 15 ms per step, so
