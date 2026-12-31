@@ -1,0 +1,243 @@
+diff --git a/ggml/src/ggml-cuda/u4-prompt.cuh b/ggml/src/ggml-cuda/u4-prompt.cuh
+index 7acd5a27c..45e579dae 100644
+--- a/ggml/src/ggml-cuda/u4-prompt.cuh
++++ b/ggml/src/ggml-cuda/u4-prompt.cuh
+@@ -1,8 +1,8 @@
+ #pragma once
+ 
+ // u4_mul_mat for many columns (prompts), the same arithmetic. The activations of N column groups stream through shared memory with
+-// asynchronous copies. Each of the NW warps keeps the weights of its nt tiles in registers and loads those of the next unit while it
+-// multiplies. The weights are read once per 8*N columns.
++// asynchronous copies. Each of the NW warps keeps the weights of its nt tiles in registers (single-buffered for zero register spill
++// on SM86 at NW=12) and streams activation bit-planes per plane from shared memory. The weights are read once per 8*N columns.
+ #include "u4-kernels.cuh"
+ #include "cp-async.cuh"
+ 
+@@ -22,8 +22,8 @@ static __device__ __forceinline__ int4 u4_load_shared(const unsigned int p) {
+     return v;
+ }
+ 
+-template <int P, int nt, int N, int NW, bool swiglu, int D = 2>
+-static __global__ void __launch_bounds__(NW*32) u4_mul_mat_wide(
++template <int P, int nt, int N, int NW, bool swiglu, int D = 2, int PRELOAD = 128>
++static __global__ void __launch_bounds__(NW*32, 1) u4_mul_mat_wide(
+         const __grid_constant__ u4_mats mats, const u4_act<P> * act, const int act_ncg, const int nu, const int ncol) {
+     extern __shared__ float shmem[];
+     char * const bufs = (char *) shmem;
+@@ -42,6 +42,7 @@ static __global__ void __launch_bounds__(NW*32) u4_mul_mat_wide(
+     const int tiles = mats.tiles[im];
+     const int64_t size = (int64_t) tiles*nu*16;
+     const int col0 = blockIdx.x*N;
++    const int max_cg = (ncol + 7)/8 - 1;
+ 
+     const int4     * xq[nt];
+     const uint32_t * xd[nt];
+@@ -62,30 +63,13 @@ static __global__ void __launch_bounds__(NW*32) u4_mul_mat_wide(
+         for (int i = 0; i < (ACHUNK + NTHR - 1)/NTHR; i++) {
+             const int c = i*NTHR + tid;
+             if (c < ACHUNK) {
+-                const int k = c/ALINES, o = c%ALINES, cg = col0 + k;
++                const int k = c/ALINES, o = c%ALINES, cg = min(col0 + k, max_cg);
+                 const char * src = (const char *) (act + ((int64_t) (cg/act_ncg)*nu + u)*act_ncg + cg%act_ncg);
+-                cp_async_cg_16<0>(dst + c*16, src + o*16);
++                cp_async_cg_16<PRELOAD>(dst + c*16, src + o*16);
+             }
+         }
+         u4_async_commit();
+     };
+-    int4     x_next[nt][4];
+-    uint32_t d_next[nt][2];
+-    uint32_t m_next[nt][2];
+-    const auto load = [&](const int u) {
+-#pragma unroll
+-        for (int k = 0; k < nt; k++) {
+-#pragma unroll
+-            for (int j = 0; j < 4; j++) {
+-                x_next[k][j] = u4_load(xq[k] + (int64_t) u*128 + j*32);
+-            }
+-#pragma unroll
+-            for (int r = 0; r < 2; r++) {
+-                asm volatile("ld.global.b32 %0, [%1];" : "=r"(d_next[k][r]) : "l"(xd[k] + u*16 + 8*r));
+-                asm volatile("ld.global.u8 %0, [%1];"  : "=r"(m_next[k][r]) : "l"(xm[k] + u*16 + 8*r));
+-            }
+-        }
+-    };
+ 
+     float sum[nt][N][4];
+ #pragma unroll
+@@ -95,9 +79,12 @@ static __global__ void __launch_bounds__(NW*32) u4_mul_mat_wide(
+ 
+ #pragma unroll
+     for (int i = 0; i < D - 1; i++) {
+-        fetch(i, bufs + i*N*ASIZE);
++        if (i < nu) {
++            fetch(i, bufs + i*N*ASIZE);
++        } else {
++            u4_async_commit();
++        }
+     }
+-    load(0);
+     int at = 0; // buffer of unit u
+ #pragma unroll 1
+     for (int u = 0; u < nu; u++) {
+@@ -108,24 +95,21 @@ static __global__ void __launch_bounds__(NW*32) u4_mul_mat_wide(
+         for (int k = 0; k < nt; k++) {
+ #pragma unroll
+             for (int j = 0; j < 4; j++) {
+-                x[k][j] = x_next[k][j];
++                x[k][j] = u4_load(xq[k] + (int64_t) u*128 + j*32);
+             }
+ #pragma unroll
+             for (int r = 0; r < 2; r++) {
+-                const half2 dm = *(const half2 *) &d_next[k][r];
++                const half2 dm = *(const half2 *) (xd[k] + u*16 + 8*r);
+                 d[k][r] = __low2float(dm);
+-                m[k][r] = fmaf(8.0f, d[k][r], -__high2float(dm)*(float) m_next[k][r]);
++                m[k][r] = fmaf(8.0f, d[k][r], -__high2float(dm)*(float) xm[k][u*16 + 8*r]);
+             }
+         }
+         u4_async_wait<D - 2>();
+         __syncthreads(); // the activations of unit u are there, and nobody reads those of unit u - 1 any more
+-        if (u + 1 < nu) {
+-            load(u + 1);
+-            if (u + D - 1 < nu) {
+-                fetch(u + D - 1, bufs + (at == 0 ? D - 1 : at - 1)*N*ASIZE);
+-            } else {
+-                u4_async_commit(); // an empty group keeps the count
+-            }
++        if (u + D - 1 < nu) {
++            fetch(u + D - 1, bufs + (at == 0 ? D - 1 : at - 1)*N*ASIZE);
++        } else if (u + 1 < nu) {
++            u4_async_commit(); // an empty group keeps the count
+         }
+ 
+         const unsigned int ybase = ggml_cuda_cvta_generic_to_shared((void *) buf);
+@@ -133,30 +117,29 @@ static __global__ void __launch_bounds__(NW*32) u4_mul_mat_wide(
+ #pragma unroll
+         for (int c = 0; c < N; c++) {
+             const unsigned int y = ybase + c*ASIZE;
+-            int4 b[P][2];
+-#pragma unroll
+-            for (int p = 0; p < 2*P; p++) {
+-                b[p/2][p%2] = u4_load_shared(y + (p*32 + lane)*16);
+-            }
+             const int4   si = u4_load_shared(y + (P*64 + t)*16);
+-            const float4 s = *(const float4 *) &si;
++            const float4 s  = *(const float4 *) &si;
+             int q[nt][4] = {};
+ #pragma unroll
+             for (int p = P - 1; p >= 0; p--) {
++                if (p < P - 1) {
+ #pragma unroll
+-                for (int i = 0; i < nt*4; i++) {
+-                    (&q[0][0])[i] <<= 4;
++                    for (int i = 0; i < nt*4; i++) {
++                        (&q[0][0])[i] <<= 4;
++                    }
+                 }
++                const int4 b0 = u4_load_shared(y + ((2*p)*32 + lane)*16);
++                const int4 b1 = u4_load_shared(y + ((2*p + 1)*32 + lane)*16);
+ #pragma unroll
+                 for (int j = 0; j < 4; j++) {
+-                    const int4 & bj = b[p][j/2];
+-                    const int b0 = j%2 ? bj.z : bj.x, b1 = j%2 ? bj.w : bj.y;
++                    const int b_lo = (j == 0) ? b0.x : (j == 1) ? b0.z : (j == 2) ? b1.x : b1.z;
++                    const int b_hi = (j == 0) ? b0.y : (j == 1) ? b0.w : (j == 2) ? b1.y : b1.w;
+ #pragma unroll
+                     for (int k = 0; k < nt; k++) {
+                         if (p == P - 1) {
+-                            u4_mma<true >(q[k], x[k][j], b0, b1);
++                            u4_mma<true >(q[k], x[k][j], b_lo, b_hi);
+                         } else {
+-                            u4_mma<false>(q[k], x[k][j], b0, b1);
++                            u4_mma<false>(q[k], x[k][j], b_lo, b_hi);
+                         }
+                     }
+                 }
+diff --git a/ggml/src/ggml-cuda/u4.cu b/ggml/src/ggml-cuda/u4.cu
+index d8e1ed4a4..f72ab29aa 100644
+--- a/ggml/src/ggml-cuda/u4.cu
++++ b/ggml/src/ggml-cuda/u4.cu
+@@ -4,6 +4,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <cstring>
+ 
+ // Accuracy reference: FP32 products with compensated sums, one block per tile of 16 rows and column.
+@@ -81,7 +82,7 @@ static u4_kernel<P> u4_select(const int ncol, const bool swiglu, const bool lora
+     if (swiglu) {
+         switch (u4_ncg(ncol, swiglu)) {
+             case 1:  return u4_get_kernel<P, 1, 2, p3 ? 2 : 4, 1, false, true, false>();
+-            case 2:  return u4_get_kernel<P, 2, 4, 2, 1, true,  true, false>();
++            case 2:  return u4_get_kernel<P, 2, p3 ? 2 : 4, 2, 1, true,  true, false>();
+             case 3:  return u4_get_kernel<P, 3, 4, 2, 1, true,  true, false>();
+             default: return ncol > 32 ? u4_get_kernel<P, 4, 4, 1, 4, false, true, false>() :
+                                         u4_get_kernel<P, 4, p3 ? 4 : 2, p3 ? 2 : 3, 1, p3, true, false>();
+@@ -115,7 +116,25 @@ static u4_kernel<P> u4_select(const int ncol, const bool swiglu, const bool lora
+ 
+ template <int P>
+ static u4_kernel<P> u4_select(const ggml_cuda_u4_plan & plan) {
+-    return plan.mats.n_units ? u4_get_kernel<P, 2, 4, 4, 1, true, false, false, true>() : u4_select<P>(plan.ncol, plan.swiglu, plan.lora_a != nullptr);
++    if (plan.mats.n_units) {
++        return u4_get_kernel<P, 2, 4, P == 3 ? 2 : 4, 1, true, false, false, true>();
++    }
++    if constexpr (P == 3) {
++        if (!plan.swiglu && !plan.lora_a && plan.mats.n == 1) {
++            if (plan.mats.tiles[0] <= 128 && plan.ncg == 2) {
++                return u4_get_kernel<P, 2, 1, 8, 1, false, false, false>();
++            }
++            if (plan.mats.tiles[0] >= 4096) {
++                if (plan.ncg == 2) {
++                    return u4_get_kernel<P, 2, 3, 2, 1, true, false, false>();
++                }
++                if (plan.ncg == 1) {
++                    return u4_get_kernel<P, 1, 2, 1, 1, true, false, false>();
++                }
++            }
++        }
++    }
++    return u4_select<P>(plan.ncol, plan.swiglu, plan.lora_a != nullptr);
+ }
+ 
+ bool ggml_cuda_u4_supported(const ggml_tensor * op) {
+@@ -194,13 +213,18 @@ static bool u4_prompt_8bit(const ggml_cuda_u4_plan & plan, const char * name) {
+     return plan.ncol > 64 && use[plan.swiglu ? 0 : strstr(name, "ffn_down") ? 1 : 2];
+ }
+ 
+-// Only faster than u4_mul_mat with 2 planes (8 bits)
+-template <bool swiglu>
++// Tuned on an RTX 3090, used on every card: faster than u4_mul_mat for P = 2 (8 bits) and for P = 3 (12 bits) without SwiGLU
++template <int P, bool swiglu>
+ static void u4_run_prompt(ggml_backend_cuda_context & ctx, const ggml_cuda_u4_plan & plan) {
+-    constexpr int P = 2, nt = 2, N = 8, NW = 8, D = 2;
++    constexpr int nt = 2, N = 8, NW = 12, D = P == 2 ? 3 : 2;
+     constexpr int nbytes_shared = D*N*(128*P/2 + 4)*16;
+-    static_assert(nbytes_shared <= 48*1024, "more needs cudaFuncSetAttribute on every device");
+     const auto fn = u4_mul_mat_wide<P, nt, N, NW, swiglu, D>;
++    static std::atomic<uint32_t> init_mask{0};
++    const uint32_t dev_bit = 1u << ctx.device;
++    if (!(init_mask.load(std::memory_order_relaxed) & dev_bit)) {
++        CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared));
++        init_mask.fetch_or(dev_bit, std::memory_order_relaxed);
++    }
+     const int nsets = (plan.ncol + 8*N - 1)/(8*N);
+     const int tiles = (swiglu ? nt/2 : nt)*NW;
+     int blocks = 0;
+@@ -217,8 +241,13 @@ static void u4_run_prompt(ggml_backend_cuda_context & ctx, const ggml_cuda_u4_pl
+ 
+ // The activations are quantized before dst is written, so dst can overlap src1.
+ static void u4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_u4_plan & plan, const ggml_cuda_u4_source * source = nullptr, const char * name = "") {
+-    if (!source && !plan.lora_a && !plan.mats.n_units && u4_prompt_8bit(plan, name)) {
+-        return plan.swiglu ? u4_run_prompt<true>(ctx, plan) : u4_run_prompt<false>(ctx, plan);
++    if (!source && !plan.lora_a && !plan.mats.n_units) {
++        if (u4_prompt_8bit(plan, name)) {
++            return plan.swiglu ? u4_run_prompt<2, true>(ctx, plan) : u4_run_prompt<2, false>(ctx, plan);
++        }
++        if (!plan.swiglu && plan.ncol > 64 && ggml_cuda_u4_planes() == 3) {
++            return u4_run_prompt<3, false>(ctx, plan);
++        }
+     }
+     ggml_cuda_pool_alloc<char> act(ctx.pool(), ggml_cuda_u4_act_size(plan));
+     if (source) {

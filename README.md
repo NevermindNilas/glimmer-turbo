@@ -206,6 +206,8 @@ several slots, answers are also calculated this way while another slot reads a p
 Parts of the model that a LoRA adapter changes always keep 12 bits, so they do not get faster. The server log says whether the
 setting is on or was ignored because of a wrong value. Tested on the RTX 3090 only.
 
+The kernel that reads prompts (by GoudaCouda) is used on every card, with and without this setting, but only the RTX 3090 was tested.
+
 ## Data in the patch
 
 Two small tables were tuned on recorded coding agent sessions: how to grow the draft tree, and a shortcut for the drafter's
