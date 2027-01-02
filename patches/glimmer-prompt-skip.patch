@@ -1,0 +1,392 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index e0e4df63b..c88a8b483 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -210,6 +210,9 @@ struct common_speculative_impl {
+ 
+     virtual bool process(const common_batch & batch) = 0;
+ 
++    // (optional) see common_speculative_set_prompt_ends
++    virtual void set_prompt_ends(llama_seq_id /*seq_id*/, const std::vector<llama_pos> & /*ends*/) {}
++
+     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
+ 
+     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
+@@ -1016,6 +1019,23 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
+     // ref: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/DeepSeek_V41_Tech_Report.pdf
+     int32_t swa_bound = 0;
+ 
++    // when positive, no layer of the draft looks back further than this, and prompt tokens out of reach are not injected
++    int32_t prompt_window = 0;
++    std::vector<std::vector<llama_pos>> prompt_ends; // per sequence, see common_speculative_set_prompt_ends
++
++    // index of the first row that is in the window before one of the prompt ends, or after the last of them
++    static int32_t first_needed_row(const common_batch & batch, int32_t i_beg, int32_t n_rows,
++            const std::vector<llama_pos> & ends, int32_t window) {
++        for (int32_t i = 0; i < n_rows; ++i) {
++            const llama_pos pos = batch.tokens[i_beg + i].pos[0];
++            const auto      end = std::upper_bound(ends.begin(), ends.end(), pos);
++            if (end == ends.end() || *end - pos <= window) {
++                return i;
++            }
++        }
++        return n_rows;
++    }
++
+     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
+         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
+     {
+@@ -1090,7 +1110,11 @@ protected:
+             if (is_swa_bounded) {
+                 GGML_ASSERT(llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft));
+                 swa_bound = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
++            } else if (n_swa_dft > 1 && llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft)) {
++                const char * env = getenv("LLAMA_DFLASH_PROMPT_WINDOW"); // 0 = give the whole prompt to the draft
++                prompt_window = env == nullptr || atoi(env) != 0 ? n_swa_dft - 1 : 0;
+             }
++            prompt_ends.resize(n_seq);
+         }
+ 
+         const int32_t n_draft_max = opt.n_draft_max;
+@@ -1207,6 +1231,12 @@ public:
+         }
+     }
+ 
++    void set_prompt_ends(llama_seq_id seq_id, const std::vector<llama_pos> & ends) override {
++        if (seq_id >= 0 && seq_id < (llama_seq_id) prompt_ends.size()) {
++            prompt_ends[seq_id] = ends;
++        }
++    }
++
+     bool process(const common_batch & batch_in) override {
+         if (batch_in.size() <= 0) {
+             return true;
+@@ -1272,6 +1302,17 @@ public:
+                     }
+                 }
+             }
++            if (prompt_window > 0 && !prompt_ends[seq_id].empty()) {
++                start_offset = first_needed_row(batch_in, i_batch_beg[seq_id], n_rows, prompt_ends[seq_id], prompt_window);
++                if (start_offset < n_rows) {
++                    // after skipped tokens, what the draft still holds is out of reach too
++                    const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
++                    const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
++                    if (p_last >= 0 && p_first > p_last + 1) {
++                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
++                    }
++                }
++            }
+             for (int32_t offset = start_offset; offset < n_rows; offset += n_ubatch) {
+                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
+ 
+@@ -3662,6 +3703,16 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
+     }
+ }
+ 
++void common_speculative_set_prompt_ends(common_speculative * spec, llama_seq_id seq_id, const std::vector<llama_pos> & ends) {
++    if (spec == nullptr) {
++        return;
++    }
++
++    for (auto & impl : spec->impls) {
++        impl->set_prompt_ends(seq_id, ends);
++    }
++}
++
+ bool common_speculative_process(common_speculative * spec, const common_batch & batch) {
+     bool result = true;
+ 
+diff --git a/common/speculative.h b/common/speculative.h
+index a05bcb285..b1c15a94b 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -95,6 +95,11 @@ common_speculative_draft_params & common_speculative_get_draft_params(common_spe
+ // optionally call once at the beginning of a new generation
+ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
+ 
++// optionally call before the prompt of a request is processed: the positions where the state of the draft is used, ascending
++// (the end of the prompt and the checkpoints before it). Prompt tokens that are outside of the attention window of the draft
++// at all of them are not given to it. Empty: every token is given to the draft
++void common_speculative_set_prompt_ends(common_speculative * spec, llama_seq_id seq_id, const std::vector<llama_pos> & ends);
++
+ // process the batch and update the internal state of the speculative context
+ bool common_speculative_process(common_speculative * spec, const common_batch & batch);
+ 
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index fb6df6d40..f857935a9 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -3982,28 +3982,19 @@ ggml_tensor * llm_graph_context::build_attn(
+ }
+ 
+ // the iswa build_attn with the KQ mask and kv_rows given by the caller, which has to keep them in sync
+-static ggml_tensor * build_attn_iswa_impl(
++// rotate the attention inputs and store K/V in the cache, the nodes are added in the order that backends fuse
++static void build_attn_iswa_store(
+         const llm_graph_context & gctx,
+         llm_graph_input_attn_kv_iswa * inp,
+-        ggml_tensor * wo,
+-        ggml_tensor * wo_b,
+-        ggml_tensor * q_cur,
+-        ggml_tensor * k_cur,
+-        ggml_tensor * v_cur,
+-        const llm_attn_mask & attn_mask,
+-        ggml_tensor * sinks,
+-        ggml_tensor * v_mla,
+-            float     kq_scale,
+-            int       il,
+-        ggml_tensor * bias = nullptr,
+-        ggml_tensor * bias_idxs = nullptr) {
++        ggml_tensor *& q_cur,
++        ggml_tensor *& k_cur,
++        ggml_tensor *& v_cur,
++            bool       store_kv,
++            int        il) {
+     ggml_context * ctx0 = gctx.ctx0;
+     ggml_cgraph  * gf   = gctx.gf;
+ 
+-    const auto & hparams = gctx.hparams;
+-    const auto & cparams = gctx.cparams;
+-
+-    const bool is_swa = hparams.is_swa(il);
++    const bool is_swa = gctx.hparams.is_swa(il);
+ 
+     auto * k_rot = is_swa ? inp->self_k_rot_swa[il] : inp->self_k_rot[il];
+     auto * v_rot = is_swa ? inp->self_v_rot_swa[il] : inp->self_v_rot[il];
+@@ -4037,14 +4028,6 @@ static ggml_tensor * build_attn_iswa_impl(
+         ggml_build_forward_expand(gf, v_cur);
+     }
+ 
+-    // whole seq fits into batch in training mode
+-    const bool use_kv_cur = cparams.training && k_cur && v_cur;
+-    if (use_kv_cur) {
+-        GGML_ASSERT(mctx_cur->get_n_kv() == gctx.n_tokens);
+-    }
+-
+-    const bool store_kv = !use_kv_cur || hparams.n_layer_kv_from_start >= 0;
+-
+     // optionally store to KV cache
+     if (store_kv && k_cur) {
+         const auto & k_idxs = is_swa ? inp->get_k_idxs_swa() : inp->get_k_idxs();
+@@ -4057,6 +4040,54 @@ static ggml_tensor * build_attn_iswa_impl(
+ 
+         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+     }
++}
++
++void llm_graph_context::build_attn_store_kv(
++        llm_graph_input_attn_kv_iswa * inp,
++        ggml_tensor * q_cur,
++        ggml_tensor * k_cur,
++        ggml_tensor * v_cur,
++            int       il) const {
++    // q_cur is not read by anything, but backends fuse the preparation of Q, K and V with the store
++    build_attn_iswa_store(*this, inp, q_cur, k_cur, v_cur, true, il);
++}
++
++static ggml_tensor * build_attn_iswa_impl(
++        const llm_graph_context & gctx,
++        llm_graph_input_attn_kv_iswa * inp,
++        ggml_tensor * wo,
++        ggml_tensor * wo_b,
++        ggml_tensor * q_cur,
++        ggml_tensor * k_cur,
++        ggml_tensor * v_cur,
++        const llm_attn_mask & attn_mask,
++        ggml_tensor * sinks,
++        ggml_tensor * v_mla,
++            float     kq_scale,
++            int       il,
++        ggml_tensor * bias = nullptr,
++        ggml_tensor * bias_idxs = nullptr) {
++    ggml_context * ctx0 = gctx.ctx0;
++
++    const auto & hparams = gctx.hparams;
++    const auto & cparams = gctx.cparams;
++
++    const bool is_swa = hparams.is_swa(il);
++
++    auto * v_rot = is_swa ? inp->self_v_rot_swa[il] : inp->self_v_rot[il];
++
++    const auto * mctx_iswa = inp->mctx;
++    const auto * mctx_cur = is_swa ? mctx_iswa->get_swa() : mctx_iswa->get_base();
++
++    // whole seq fits into batch in training mode
++    const bool use_kv_cur = cparams.training && k_cur && v_cur;
++    if (use_kv_cur) {
++        GGML_ASSERT(mctx_cur->get_n_kv() == gctx.n_tokens);
++    }
++
++    const bool store_kv = !use_kv_cur || hparams.n_layer_kv_from_start >= 0;
++
++    build_attn_iswa_store(gctx, inp, q_cur, k_cur, v_cur, store_kv, il);
+ 
+     ggml_tensor * q = q_cur;
+     ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index b42b0a2c3..165a4d7e0 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1374,6 +1374,14 @@ struct llm_graph_context {
+     ggml_tensor * build_rope_indexer(ggml_tensor * cur, ggml_tensor * pos, int il) const;
+     ggml_tensor * build_inp_attn_scale() const;
+     ggml_tensor * build_inp_out_ids() const;
++
++    // store K/V of a layer whose attention output nobody reads
++    void build_attn_store_kv(
++            llm_graph_input_attn_kv_iswa * inp,
++            ggml_tensor * q_cur,
++            ggml_tensor * k_cur,
++            ggml_tensor * v_cur,
++                    int   il) const;
+     ggml_tensor * build_inp_mean() const;
+     ggml_tensor * build_inp_cls() const;
+     ggml_tensor * build_inp_moe_ids(int64_t n_used, int64_t n_rows) const;
+diff --git a/src/models/muse-glimmer.cpp b/src/models/muse-glimmer.cpp
+index 74523dff9..ece5c179f 100644
+--- a/src/models/muse-glimmer.cpp
++++ b/src/models/muse-glimmer.cpp
+@@ -118,15 +118,24 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
+             Kcur = build_rope(Kcur, inp_pos, il);
+             cb(Kcur, "Kcur_rope", il);
+ 
++            // a prompt batch without outputs only needs the K/V of the last layer
++            const bool kv_only = il == n_layer - 1 && inp_out_ids && n_outputs == 0 && !cparams.training;
++
+             // SDPA. wo is deferred; the gate goes between attn_out and o_proj.
+-            cur = build_attn(inp_attn,
+-                    NULL, NULL,
+-                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+-            cb(cur, "attn_out", il);
++            if (kv_only) {
++                build_attn_store_kv(inp_attn, Qcur, Kcur, Vcur, il);
++            } else {
++                cur = build_attn(inp_attn,
++                        NULL, NULL,
++                        Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
++                cb(cur, "attn_out", il);
++            }
+ 
+             if (il == n_layer - 1 && inp_out_ids) {
+-                cur      = ggml_get_rows(ctx0, cur,      inp_out_ids);
+                 attn_inp = ggml_get_rows(ctx0, attn_inp, inp_out_ids);
++                // kv_only: attn_inp has no rows here, and neither has the attention output
++                cur      = kv_only ? ggml_view_2d(ctx0, attn_inp, n_embd_head*n_head, 0, attn_inp->nb[1], 0)
++                                   : ggml_get_rows(ctx0, cur, inp_out_ids);
+                 inpSA    = ggml_get_rows(ctx0, inpSA,    inp_out_ids);
+             }
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index b00a60d48..e20bf7901 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -230,6 +230,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+ endif()
+ 
+ llama_build(test-llama-archs.cpp)
++llama_build_and_test(test-prompt-skip.cpp)
+ llama_build(test-tree.cpp)
+ llama_build(test-tree-sampling.cpp)
+ llama_build(test-tree-real.cpp)
+diff --git a/tests/test-prompt-skip.cpp b/tests/test-prompt-skip.cpp
+new file mode 100644
+index 000000000..4a39d440b
+--- /dev/null
++++ b/tests/test-prompt-skip.cpp
+@@ -0,0 +1,63 @@
++// prompt batches without outputs store the K/V of the last layer without its attention: same state and logits as the full graph
++// (tiny random muse-glimmer, CPU)
++#define main archs_main
++#include "test-llama-archs.cpp"
++#undef main
++
++static std::vector<uint8_t> state(llama_context * c) {
++    std::vector<uint8_t> st(llama_state_seq_get_size(c, 0));
++    GGML_ASSERT(llama_state_seq_get_data(c, st.data(), st.size(), 0) == st.size());
++    return st;
++}
++
++int main() {
++    const float sd = 1.0e-2f;
++    llama_log_set([](ggml_log_level l, const char * t, void *) { if (l >= GGML_LOG_LEVEL_WARN && l != GGML_LOG_LEVEL_CONT) fputs(t, stderr); }, nullptr);
++    init_normal_pool(1234, sd);
++    auto gg    = get_gguf_ctx(LLM_ARCH_MUSE_GLIMMER, false, 4);
++    auto model = get_model(gg.get(), nullptr, 1234, sd, {}, LLAMA_SPLIT_MODE_LAYER);
++    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
++
++    int n_bad = 0;
++    for (const ggml_type kt : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
++        for (const int n_prompt : { 33, 200, 500 }) {
++            // full: every batch has an output, so the whole last layer runs; skip: only the last batch has one
++            std::vector<uint8_t> st[2];
++            std::vector<float>   lo[2];
++            int                  n_fa[2] = { 0, 0 };
++            for (int skip = 0; skip < 2; ++skip) {
++                llama_context_params p = llama_context_default_params();
++                p.n_ctx = 1024; p.n_batch = 32; p.n_ubatch = 32; p.n_threads = 4; p.n_threads_batch = 4; p.swa_full = false;
++                p.type_k = kt; p.type_v = kt; p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
++                p.cb_eval_user_data = &n_fa[skip];
++                p.cb_eval = [](ggml_tensor * t, bool ask, void * n) { if (ask && t->op == GGML_OP_FLASH_ATTN_EXT) { ++*(int *) n; } return false; };
++                llama_context_ptr c(llama_init_from_model(model.get(), p));
++                GGML_ASSERT(c);
++                n_fa[skip] = 0;
++                std::mt19937 rng(7);
++                const auto decode = [&](int from, int to, bool last) {
++                    common_batch b(c.get());
++                    for (int i = from; i < to; ++i) {
++                        b.add((llama_token) (rng() % n_vocab), i, 0, i == to - 1 && (last || !skip));
++                    }
++                    GGML_ASSERT(llama_process(c.get(), LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0);
++                    llama_synchronize(c.get());
++                };
++                for (int i = 0; i < n_prompt; i += 32) {
++                    decode(i, std::min(i + 32, n_prompt), i + 32 >= n_prompt);
++                }
++                st[skip] = state(c.get());
++                for (int k = 0; k < 20; ++k) {
++                    const float * l = llama_get_logits_ith(c.get(), -1);
++                    lo[skip].insert(lo[skip].end(), l, l + n_vocab);
++                    decode(n_prompt + k, n_prompt + k + 1, true);
++                }
++            }
++            const bool ok = st[0] == st[1] && lo[0] == lo[1] && n_fa[1] < n_fa[0];
++            printf("kv=%s prompt=%3d: state %s (%zu bytes), logits %s (%zu values), attention nodes %d -> %d: %s\n", ggml_type_name(kt), n_prompt,
++                    st[0] == st[1] ? "identical" : "DIFFERENT", st[0].size(), lo[0] == lo[1] ? "identical" : "DIFFERENT", lo[0].size(), n_fa[0], n_fa[1], ok ? "ok" : "FAIL");
++            n_bad += !ok;
++        }
++    }
++    return n_bad != 0;
++}
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 5f28b1cd0..2b40f69e9 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4805,6 +4805,28 @@ private:
+ 
+                         slot.prompt.tokens.keep_first(n_past);
+ 
++                        // the draft only needs the tokens in its window before the end of the prompt, and before the checkpoints
++                        // that are made on the way there (user messages, and the last 4 + n_ubatch tokens, see below)
++                        {
++                            std::vector<llama_pos> ends;
++                            const int32_t n_prompt = slot.task->n_tokens();
++                            // with media the positions are not token indices, and children copy the state at other places
++                            if (!input_tokens.has_mtmd && !slot.task->is_parent() && !slot.task->is_child()) {
++                                for (const auto & span : slot.task->params.message_spans.spans) {
++                                    if (span.role == COMMON_CHAT_ROLE_USER && span.pos > 0 && (int32_t) span.pos < n_prompt) {
++                                        ends.push_back((llama_pos) span.pos);
++                                    }
++                                }
++                                for (const int32_t n_last : { 4 + (int32_t) n_ubatch, 4, 0 }) {
++                                    if (n_prompt > n_last) {
++                                        ends.push_back(n_prompt - n_last);
++                                    }
++                                }
++                                std::sort(ends.begin(), ends.end());
++                            }
++                            common_speculative_set_prompt_ends(spec.get(), slot.id, ends);
++                        }
++
+                         // this is to signal the client that the request has started processing
+                         if (slot.task->params.stream) {
+                             if (slot.task->params.return_progress) {

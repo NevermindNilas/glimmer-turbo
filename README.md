@@ -140,6 +140,7 @@ Already have the two model files? `MODELS=/path/to/folder ./install.sh`, and the
 | `SPEC_TREE_TOTAL` | 32 | with several slots: how many guesses all draft trees of one step may have together. Above 32 the kernels read the weights twice |
 | `GGML_CUDA_U4_PROMPT_BITS` | not set | `8,12,12` reads prompts about 15 % faster by rounding part of the calculation to 8 instead of 12 bits (by KarmaKomodo). `8` rounds all of it: about 30 % faster, but clearly less accurate. **Both change the output a little**, see [below](#does-it-change-the-output) |
 | `LLAMA_DFLASH_CONV_Q4U` | 0 | 1 stores ten layers of the drafter in 4 instead of 16 bits (by GoudaCouda). Saves about 150 MB of VRAM. The drafts change, so the same seed can give another text, but the big model still checks every token. Speed: 2.6 % faster for the author, no difference in my short test |
+| `LLAMA_DFLASH_PROMPT_WINDOW` | 1 | while reading a prompt, the drafter only gets the tokens that it can still look back on (2048 before the end and before each chat checkpoint). 0 gives it the whole prompt, as before |
 
 To keep chats over a restart of the server, create a private folder once with `mkdir -p -m 700 ~/.cache/glimmer-prompts`, then use
 `./run.sh --cache-disk ~/.cache/glimmer-prompts --cache-disk-max-size 6144`. Stop the server with Ctrl+C (once) and it saves them;
@@ -176,6 +177,8 @@ python3 bench/bench.py --compare stock turbo mycard
 - **A tree of guesses instead of a chain.** The drafter's scores give several likely continuations. The model checks 16
   to 32 of them in one pass (often only 8 at long contexts, where each one costs more) and keeps the longest correct path.
 - **Less overhead.** Fused kernels for attention on the q8_0 cache, norms and the drafter, and top-k on the GPU.
+- **Less work for prompts.** While a prompt is read, nobody needs the attention result of the last layer, so only its keys and
+  values are stored. The drafter only gets the tokens inside its window.
 
 ## Does it change the output?
 
