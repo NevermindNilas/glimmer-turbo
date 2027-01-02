@@ -203,7 +203,7 @@ somewhat higher values for `8,12,12` and `8`):
 
 The setting is used for every batch of more than 64 tokens. With one slot, only prompts are that large and writing keeps 12 bits. With
 several slots, answers are also calculated this way while another slot reads a prompt, or when many slots write at the same time.
-Parts of the model that a LoRA adapter changes always keep 12 bits, so they do not get faster. The server log says whether the
+Rank-1 LoRA adapters also use the wide prompt kernel (at more than 448 tokens in 12-bit mode and at least 160 tokens with `8`, keeping the non-LoRA path unchanged); higher-rank LoRAs still fall back to the older kernel. With `8,12,12`, LoRA layers keep 12 bits. The server log says whether the
 setting is on or was ignored because of a wrong value. Tested on the RTX 3090 only.
 
 The kernel that reads prompts (by GoudaCouda) is used on every card, with and without this setting, but only the RTX 3090 was tested.

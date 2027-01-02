@@ -1,0 +1,130 @@
+diff --git a/ggml/src/ggml-cuda/u4-prompt.cuh b/ggml/src/ggml-cuda/u4-prompt.cuh
+index 45e579d..916c291 100644
+--- a/ggml/src/ggml-cuda/u4-prompt.cuh
++++ b/ggml/src/ggml-cuda/u4-prompt.cuh
+@@ -22,9 +22,34 @@ static __device__ __forceinline__ int4 u4_load_shared(const unsigned int p) {
+     return v;
+ }
+ 
+-template <int P, int nt, int N, int NW, bool swiglu, int D = 2, int PRELOAD = 128>
++// Reduce per-unit rank-1 LoRA dot products written by u4_quantize into lora_dot[col] = lora_scale * sum_u (a_u . x_u).
++template <int P>
++static __global__ void __launch_bounds__(256) u4_lora_reduce(
++        const u4_act<P> * act, float * lora_dot, const float lora_scale, const int nu, const int N, const int ncol) {
++    const int c = blockIdx.x*8 + threadIdx.y;
++    if (c >= ncol) {
++        return;
++    }
++    const int cg = c/8, lane = threadIdx.x;
++    const u4_act<P> * base = act + (int64_t) (cg/N)*nu*N + cg%N;
++    float sum = 0.0f;
++    for (int u = lane; u < nu; u += 32) {
++        sum += ((const float *) base[(int64_t) u*N].la)[c%8];
++    }
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) {
++        sum += __shfl_xor_sync(0xFFFFFFFF, sum, o);
++    }
++    if (lane == 0) {
++        lora_dot[c] = lora_scale*sum;
++    }
++}
++
++template <int P, int nt, int N, int NW, bool swiglu, int D = 2, int PRELOAD = 128, bool lora = false>
+ static __global__ void __launch_bounds__(NW*32, 1) u4_mul_mat_wide(
+-        const __grid_constant__ u4_mats mats, const u4_act<P> * act, const int act_ncg, const int nu, const int ncol) {
++        const __grid_constant__ u4_mats mats, const u4_act<P> * act, const int act_ncg, const int nu, const int ncol,
++        const float * lora_b = nullptr, const float * lora_dot = nullptr) {
++    static_assert(!(swiglu && lora));
+     extern __shared__ float shmem[];
+     char * const bufs = (char *) shmem;
+     constexpr int ALINES = 128*P/2 + 4; // 16 byte units of one group: the planes and the scales
+@@ -157,6 +182,13 @@ static __global__ void __launch_bounds__(NW*32, 1) u4_mul_mat_wide(
+     float * dst = mats.dst[im];
+ #pragma unroll
+     for (int k = 0; k < nr; k++) {
++        float lb0 = 0.0f, lb1 = 0.0f;
++        if constexpr (lora) {
++            if (tile0 + k < tiles) {
++                lb0 = lora_b[(tile0 + k)*16 + g];
++                lb1 = lora_b[(tile0 + k)*16 + g + 8];
++            }
++        }
+ #pragma unroll
+         for (int c = 0; c < N; c++) {
+ #pragma unroll
+@@ -167,6 +199,9 @@ static __global__ void __launch_bounds__(NW*32, 1) u4_mul_mat_wide(
+                     if constexpr (swiglu) {
+                         f = f/(1.0f + expf(-f))*sum[nr + k][c][i];
+                     }
++                    if constexpr (lora) {
++                        f = fmaf(i/2 ? lb1 : lb0, lora_dot[col], f);
++                    }
+                     dst[(int64_t) col*tiles*16 + (tile0 + k)*16 + g + 8*(i/2)] = f;
+                 }
+             }
+diff --git a/ggml/src/ggml-cuda/u4.cu b/ggml/src/ggml-cuda/u4.cu
+index f72ab29..ba54ab4 100644
+--- a/ggml/src/ggml-cuda/u4.cu
++++ b/ggml/src/ggml-cuda/u4.cu
+@@ -214,11 +214,12 @@ static bool u4_prompt_8bit(const ggml_cuda_u4_plan & plan, const char * name) {
+ }
+ 
+ // Tuned on an RTX 3090, used on every card: faster than u4_mul_mat for P = 2 (8 bits) and for P = 3 (12 bits) without SwiGLU
+-template <int P, bool swiglu>
++template <int P, bool swiglu, bool lora = false>
+ static void u4_run_prompt(ggml_backend_cuda_context & ctx, const ggml_cuda_u4_plan & plan) {
++    static_assert(!(swiglu && lora));
+     constexpr int nt = 2, N = 8, NW = 12, D = P == 2 ? 3 : 2;
+     constexpr int nbytes_shared = D*N*(128*P/2 + 4)*16;
+-    const auto fn = u4_mul_mat_wide<P, nt, N, NW, swiglu, D>;
++    const auto fn = u4_mul_mat_wide<P, nt, N, NW, swiglu, D, 128, lora>;
+     static std::atomic<uint32_t> init_mask{0};
+     const uint32_t dev_bit = 1u << ctx.device;
+     if (!(init_mask.load(std::memory_order_relaxed) & dev_bit)) {
+@@ -234,19 +235,38 @@ static void u4_run_prompt(ggml_backend_cuda_context & ctx, const ggml_cuda_u4_pl
+     ggml_cuda_pool_alloc<char> buf(ctx.pool(), (size_t) plan.nu*nsets*N*sizeof(u4_act<P>));
+     u4_act<P> * act = (u4_act<P> *) buf.get();
+     u4_quantize<P><<<dim3(plan.nu, nsets*N), dim3(32, 8), 0, ctx.stream()>>>(
+-        (const float *) plan.x->data, plan.x->nb[1]/sizeof(float), nullptr, act, plan.nu, N, plan.ncol);
+-    fn<<<dim3(nsets, blocks), dim3(32, NW), nbytes_shared, ctx.stream()>>>(plan.mats, act, N, plan.nu, plan.ncol);
++        (const float *) plan.x->data, plan.x->nb[1]/sizeof(float), lora ? plan.lora_a : nullptr, act, plan.nu, N, plan.ncol);
++    if constexpr (lora) {
++        ggml_cuda_pool_alloc<float> lora_dot(ctx.pool(), plan.ncol);
++        u4_lora_reduce<P><<<(plan.ncol + 7)/8, dim3(32, 8), 0, ctx.stream()>>>(
++            act, lora_dot.get(), plan.lora_scale, plan.nu, N, plan.ncol);
++        fn<<<dim3(nsets, blocks), dim3(32, NW), nbytes_shared, ctx.stream()>>>(
++            plan.mats, act, N, plan.nu, plan.ncol, plan.lora_b, lora_dot.get());
++    } else {
++        fn<<<dim3(nsets, blocks), dim3(32, NW), nbytes_shared, ctx.stream()>>>(
++            plan.mats, act, N, plan.nu, plan.ncol, nullptr, nullptr);
++    }
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
+ // The activations are quantized before dst is written, so dst can overlap src1.
+ static void u4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_u4_plan & plan, const ggml_cuda_u4_source * source = nullptr, const char * name = "") {
+-    if (!source && !plan.lora_a && !plan.mats.n_units) {
++    if (!source && !plan.mats.n_units) {
+         if (u4_prompt_8bit(plan, name)) {
+-            return plan.swiglu ? u4_run_prompt<2, true>(ctx, plan) : u4_run_prompt<2, false>(ctx, plan);
+-        }
+-        if (!plan.swiglu && plan.ncol > 64 && ggml_cuda_u4_planes() == 3) {
+-            return u4_run_prompt<3, false>(ctx, plan);
++            if (plan.lora_a) {
++                if (plan.ncol >= 160) {
++                    return u4_run_prompt<2, false, true>(ctx, plan);
++                }
++            } else {
++                return plan.swiglu ? u4_run_prompt<2, true>(ctx, plan) : u4_run_prompt<2, false>(ctx, plan);
++            }
++        } else if (!plan.swiglu && plan.ncol > 64 && ggml_cuda_u4_planes() == 3) {
++            if (!plan.lora_a) {
++                return u4_run_prompt<3, false>(ctx, plan);
++            }
++            if (plan.ncol > 448) {
++                return u4_run_prompt<3, false, true>(ctx, plan);
++            }
+         }
+     }
+     ggml_cuda_pool_alloc<char> act(ctx.pool(), ggml_cuda_u4_act_size(plan));
